@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<title>Bygg bilar med Mulle Meck — DirPlayer</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; background: #1c1c1c; color: #eee; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+  main { max-width: 34rem; padding: 2rem; }
+  a.button { display: inline-block; background: #e8a33d; color: #1c1c1c; padding: .6rem 1.2rem; border-radius: .4rem; text-decoration: none; font-weight: 600; }
+  code { background: #333; padding: 0 .3em; border-radius: .2em; }
+  small { color: #aaa; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bygg bilar med Mulle Meck</h1>
+  <p>Opens DirPlayer with the game's start movie and the settings it needs.</p>
+  <p><a class="button" id="go" href="player/index.html">Starta spelet</a></p>
+  <p><small>On the next page, press <b>Load</b> on the <code>LBSTART.DXR</code> entry (autoplay is on by default).
+  The fake movie path makes the game treat <code>game/</code> as both its CD and its install folder.
+  Add <code>#debug</code> to the player URL for DirPlayer's debugger.</small></p>
+</main>
+<script>
+  // Store the launch entry in DirPlayer's "recent movies" list, so one click loads it.
+  const base = new URL('game/', location.href).href;
+  const entry = {
+    url: base + 'Movies/LBSTART.DXR',
+    params: [],
+    fakeMoviePath: base + 'LBSTART.DXR',
+    timestamp: Date.now(),
+  };
+  const key = 'recentMovies';
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) {}
+  list = [entry, ...list.filter(m => m.url !== entry.url)];
+  localStorage.setItem(key, JSON.stringify(list));
+</script>
+</body>
+</html>

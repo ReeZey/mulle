@@ -1,0 +1,174 @@
+### 00.CXT  [LE MC95]
+members: {'sound': 54, 'script': 47, 'bitmap': 229, 'text': 10, 'shape': 1}
+chunks: BITD:228 CAS*:1 CASt:341 Cinf:1 DRCF:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:47 RIFX:1 STXT:10 cupt:2 imap:1 mmap:1 snd :54 sndH:54 sndS:54
+MCsL: []
+XTRl: []
+
+### 02.DXR  [BE MV93]
+members: {'bitmap': 80, 'sound': 16, 'script': 20, 'text': 2}
+chunks: BITD:80 CAS*:1 CASt:118 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:21 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:15 imap:1 mmap:1 snd :16 sndH:16 sndS:16
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 03.DXR  [LE MV93]
+members: {'script': 30, 'bitmap': 76, 'sound': 61, 'shape': 4, 'transition': 1, 'text': 5}
+chunks: BITD:76 CAS*:1 CASt:177 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:35 MCsL:1 RIFX:1 STXT:5 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:56 imap:1 mmap:1 snd :61 sndH:61 sndS:61
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 04.DXR  [BE MV93]
+members: {'script': 61, 'bitmap': 50, 'sound': 35, 'text': 6, 'transition': 2, 'shape': 1}
+chunks: BITD:50 CAS*:1 CASt:155 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:61 MCsL:1 RIFX:1 STXT:6 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:25 imap:1 mmap:1 snd :35 sndH:35 sndS:35
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 05.DXR  [LE MV93]
+members: {'script': 23, 'bitmap': 157, 'sound': 87, 'shape': 2, 'text': 1}
+chunks: BITD:157 CAS*:1 CASt:270 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:23 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:15 imap:1 mmap:1 snd :87 sndH:87 sndS:87
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 06.DXR  [LE MV93]
+members: {'script': 17, 'bitmap': 59, 'sound': 14, 'text': 2, 'shape': 2}
+chunks: BITD:59 CAS*:1 CASt:94 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:17 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:11 imap:1 mmap:1 snd :14 sndH:14 sndS:14
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 08.DXR  [LE MV93]
+members: {'script': 10, 'bitmap': 19, 'text': 3, 'richtext': 6, 'shape': 3}
+chunks: BITD:18 CAS*:1 CASt:41 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:10 MCsL:1 RIFX:1 RTE0:6 RTE1:6 RTE2:6 STXT:3 Sord:1 VWFI:1 VWLB:1 VWSC:1 imap:1 mmap:1
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 10.DXR  [LE MV93]
+members: {'bitmap': 121, 'script': 22, 'transition': 2, 'text': 10, 'filmloop': 2, 'sound': 14, 'shape': 1}
+chunks: BITD:121 CAS*:1 CASt:172 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:22 MCsL:1 RIFX:1 SCVW:2 STXT:10 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:9 imap:1 mmap:1 snd :14 sndH:14 sndS:14
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst', 'tempPlug', '"C:\\dok\\Mulle\\MvNoProt\\tempPlug.cst']
+XTRl: []
+
+### 12.DXR  [LE MV93]
+members: {'bitmap': 17, 'script': 4, 'transition': 3, 'sound': 3, 'shape': 2}
+chunks: BITD:17 CAS*:1 CASt:29 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:4 MCsL:1 RIFX:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 imap:1 mmap:1 snd :3 sndH:3 sndS:3
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 13.DXR  [LE MV93]
+members: {'shape': 2, 'script': 8, 'text': 3, 'sound': 1, 'bitmap': 2}
+chunks: BITD:2 CAS*:1 CASt:16 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:8 MCsL:1 RIFX:1 STXT:3 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:1 imap:1 mmap:1 snd :1 sndH:1 sndS:1
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 18.DXR  [LE MV93]
+members: {'bitmap': 8, 'script': 7, 'sound': 1}
+chunks: BITD:7 CAS*:1 CASt:16 Cinf:1 DRCF:1 FXmp:1 KEY*:1 Lctx:1 Lnam:1 Lscr:7 MCsL:1 RIFX:1 Sord:1 VWFI:1 VWSC:1 cupt:1 imap:1 mmap:1 snd :1 sndH:1 sndS:1
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 82.DXR  [LE MV93]
+members: {'script': 3, 'bitmap': 25, 'text': 7, 'sound': 6}
+chunks: BITD:25 CAS*:1 CASt:41 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:7 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:4 imap:1 mmap:1 snd :6 sndH:6 sndS:6
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 83.DXR  [LE MV93]
+members: {'bitmap': 69, 'script': 4, 'text': 5, 'sound': 8}
+chunks: BITD:69 CAS*:1 CASt:86 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:4 MCsL:1 RIFX:1 STXT:5 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:5 imap:1 mmap:1 snd :8 sndH:8 sndS:8
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 84.DXR  [LE MV93]
+members: {'text': 1, 'bitmap': 1, 'script': 3, 'sound': 1, 'transition': 1}
+chunks: BITD:1 CAS*:1 CASt:7 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:1 imap:1 mmap:1 snd :1 sndH:1 sndS:1
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 85.DXR  [LE MV93]
+members: {'text': 2, 'bitmap': 7, 'sound': 3, 'script': 4, 'transition': 1}
+chunks: BITD:7 CAS*:1 CASt:17 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:4 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:2 imap:1 mmap:1 snd :3 sndH:3 sndS:3
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 86.DXR  [LE MV93]
+members: {'bitmap': 45, 'script': 6, 'sound': 12, 'text': 2, 'transition': 1}
+chunks: BITD:44 CAS*:1 CASt:66 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:6 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:7 imap:1 mmap:1 snd :12 sndH:12 sndS:12
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 87.DXR  [LE MV93]
+members: {'text': 2, 'script': 6, 'bitmap': 9, 'sound': 8}
+chunks: BITD:9 CAS*:1 CASt:25 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:6 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:7 imap:1 mmap:1 snd :8 sndH:8 sndS:8
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 88.DXR  [LE MV93]
+members: {'bitmap': 61, 'script': 5, 'text': 6, 'sound': 7}
+chunks: BITD:61 CAS*:1 CASt:79 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:5 MCsL:1 RIFX:1 STXT:6 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:6 imap:1 mmap:1 snd :7 sndH:7 sndS:7
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 89.DXR  [LE MV93]
+members: {'text': 1, 'script': 3, 'sound': 4, 'bitmap': 4, 'transition': 1}
+chunks: BITD:4 CAS*:1 CASt:13 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:3 imap:1 mmap:1 snd :4 sndH:4 sndS:4
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 90.DXR  [LE MV93]
+members: {'script': 3, 'text': 1, 'bitmap': 3, 'sound': 4, 'transition': 1}
+chunks: BITD:3 CAS*:1 CASt:12 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:3 imap:1 mmap:1 snd :4 sndH:4 sndS:4
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 91.DXR  [LE MV93]
+members: {'sound': 4, 'bitmap': 1, 'text': 1, 'script': 3, 'transition': 1}
+chunks: BITD:1 CAS*:1 CASt:10 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:3 imap:1 mmap:1 snd :4 sndH:4 sndS:4
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 92.DXR  [LE MV93]
+members: {'bitmap': 18, 'sound': 9, 'script': 3, 'text': 2}
+chunks: BITD:18 CAS*:1 CASt:32 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:2 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:7 imap:1 mmap:1 snd :9 sndH:9 sndS:9
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 93.DXR  [LE MV93]
+members: {'text': 1, 'sound': 4, 'script': 3, 'bitmap': 5, 'transition': 1}
+chunks: BITD:5 CAS*:1 CASt:14 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:3 MCsL:1 RIFX:1 STXT:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:3 imap:1 mmap:1 snd :4 sndH:4 sndS:4
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### 94.DXR  [LE MV93]
+members: {'sound': 10, 'text': 4, 'bitmap': 25, 'script': 7, 'transition': 2}
+chunks: BITD:25 CAS*:1 CASt:48 Cinf:1 DRCF:1 FXmp:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:7 MCsL:1 RIFX:1 STXT:4 Sord:1 VWFI:1 VWLB:1 VWSC:1 cupt:9 imap:1 mmap:1 snd :10 sndH:10 sndS:10
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst', 'data', 'C:\\dok\\Mulle\\MvNoProt\\data.cst', 'CDdata', ' C:\\dok\\Mulle\\MvNoProt\\CDdata.cst']
+XTRl: []
+
+### CDDATA.CXT  [LE MC95]
+members: {'text': 433, 'sound': 221, 'bitmap': 462, 'script': 13}
+chunks: BITD:462 CAS*:1 CASt:1129 Cinf:1 DRCF:1 Fmap:1 KEY*:1 Lctx:1 Lnam:1 Lscr:13 RIFX:1 STXT:433 cupt:211 imap:1 mmap:1 snd :221 sndH:221 sndS:221
+MCsL: []
+XTRl: []
+
+### LBSTART.DXR  [BE MV93]
+members: {'bitmap': 71, 'script': 6, 'shape': 1, 'sound': 1, 'transition': 1}
+chunks: BITD:71 CAS*:1 CASt:80 Cinf:1 DRCF:1 FXmp:1 KEY*:1 Lctx:1 Lnam:1 Lscr:6 MCsL:1 RIFX:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 imap:1 mmap:1 snd :1 sndH:1 sndS:1
+MCsL: ['Internal']
+XTRl: []
+
+### TEMPPLUG.CXT  [LE MC95]
+members: {}
+chunks: Cinf:1 DRCF:1 KEY*:1 RIFX:1 imap:1 mmap:1
+MCsL: []
+XTRl: []
+
+### UNLOAD.DXR  [BE MV93]
+members: {'script': 2}
+chunks: CAS*:1 CASt:2 Cinf:1 DRCF:1 FXmp:1 KEY*:1 Lctx:1 Lnam:1 Lscr:2 MCsL:1 RIFX:1 Sord:1 VWFI:1 VWLB:1 VWSC:1 imap:1 mmap:1
+MCsL: ['Internal', 'C:\\dok\\Mulle\\MvNoProt\\00.cst']
+XTRl: []
+
+### DATA.CST  [LE MC95]
+members: {'text': 10}
+chunks: CAS*:1 CASt:10 Cinf:1 DRCF:1 Fmap:1 KEY*:1 RIFX:1 STXT:10 imap:1 mmap:1
+MCsL: []
+XTRl: []
+

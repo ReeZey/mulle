@@ -1,0 +1,23 @@
+# Original game content (copyrighted): never commit it.
+/CD/
+/extracted/
+/game/
+/Bilar/
+/Data/
+/Plugins/
+/Xtras/
+/Mulle32.exe
+/MulleBil.hlp
+/MulleHem.htm
+/Online.htm
+/DeIsL1.isu
+*.dxr
+*.DXR
+*.cxt
+*.CXT
+
+# Upstream checkouts; our changes live in patches/.
+/third_party/
+
+__pycache__/
+*.pyc
