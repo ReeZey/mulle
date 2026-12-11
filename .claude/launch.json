@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "mulle",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["-I", "tools/serve.py", "8642"],
+      "port": 8642
+    }
+  ]
+}
