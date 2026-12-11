@@ -11,6 +11,7 @@ Notes, tools and a patched [DirPlayer](https://github.com/igorlira/dirplayer-rs)
 | `player/` | Prebuilt DirPlayer web player with the patch applied |
 | `tools/` | Python helpers, `serve.py` (local server) and `build-dirplayer.sh` |
 | `play.html` | Start page that adds the game to DirPlayer's recent-movies list |
+| `preview-3ds.html` | Live preview of the game at 3DS resolution (see [inventory/3ds-preview.md](inventory/3ds-preview.md)) |
 
 ## Run it
 
