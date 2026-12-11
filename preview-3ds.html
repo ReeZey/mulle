@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mulle Meck — 3DS resolution preview</title>
+<style>
+  :root { --shell: #2b2d31; --bezel: #111; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #1c1c1c; color: #ddd;
+         display: flex; gap: 24px; padding: 16px; box-sizing: border-box; min-height: 100vh; }
+  #left { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 480px; }
+  #left iframe { flex: 1; border: 1px solid #333; border-radius: 6px; background: #000; min-height: 600px; }
+  #left p { margin: 0 0 8px; color: #aaa; }
+  #right { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .shell { background: var(--shell); border-radius: 18px; padding: 14px 22px; box-shadow: 0 6px 24px #0008; }
+  .screen { display: block; background: #000; border: 6px solid var(--bezel); border-radius: 4px;
+            image-rendering: pixelated; image-rendering: crisp-edges; }
+  .hinge { height: 10px; background: #1e1f22; margin: 0 30px; border-radius: 4px; }
+  #bottom { cursor: crosshair; touch-action: none; }
+  .controls { display: grid; grid-template-columns: auto auto; gap: 6px 12px; align-items: center; }
+  .controls label { color: #aaa; }
+  .stats { font: 12px ui-monospace, monospace; color: #888; text-align: center; max-width: 520px; }
+  select { background: #333; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 2px 4px; }
+</style>
+</head>
+<body>
+<div id="left">
+  <p>Play here as usual (press <b>Load</b> on <code>LBSTART.DXR</code>), or tap the 3DS bottom screen.
+     The right side mirrors the stage at real 3DS pixel counts.</p>
+  <iframe id="player" src="player/index.html"></iframe>
+</div>
+<div id="right">
+  <div class="shell"><canvas id="top" class="screen" width="400" height="240"></canvas></div>
+  <div class="hinge" style="width:300px"></div>
+  <div class="shell"><canvas id="bottom" class="screen" width="320" height="240"></canvas></div>
+  <div class="controls">
+    <label for="topMode">Top screen (400×240)</label>
+    <select id="topMode">
+      <option value="zoom">1:1 crop that follows the cursor</option>
+      <option value="fit">Whole stage, pillarboxed</option>
+      <option value="fill">Whole stage, stretched to 400 wide</option>
+      <option value="off">Off</option>
+    </select>
+    <label for="scaler">Downscaler</label>
+    <select id="scaler">
+      <option value="area">Smooth (area average)</option>
+      <option value="nearest">Nearest neighbour</option>
+    </select>
+    <label for="zoom">Display zoom</label>
+    <select id="zoom">
+      <option value="1">1× (pixel for pixel)</option>
+      <option value="2" selected>2×</option>
+      <option value="3">3×</option>
+    </select>
+  </div>
+  <div class="stats" id="stats">waiting for the stage…</div>
+</div>
+<script>
+const iframe = document.getElementById('player');
+const topC = document.getElementById('top'), botC = document.getElementById('bottom');
+const topX = topC.getContext('2d'), botX = botC.getContext('2d');
+const $ = id => document.getElementById(id);
+const half = document.createElement('canvas');      // stage at exactly half size
+const halfX = half.getContext('2d');
+let mouse = { x: 320, y: 240 };                     // last stage-space mouse position
+let hooked = null;
+
+function applyZoom() {
+  const z = +$('zoom').value;
+  topC.style.width = 400 * z + 'px'; topC.style.height = 240 * z + 'px';
+  botC.style.width = 320 * z + 'px'; botC.style.height = 240 * z + 'px';
+  document.querySelector('.hinge').style.width = 300 * z + 'px';
+}
+$('zoom').onchange = applyZoom; applyZoom();
+
+function stageCanvas(win) {
+  return win.document.querySelector('canvas[data-dp-stage]') ||
+         [...win.document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+}
+
+// Downscale by halving with averaging (2×2 box filter): exact for 640×480 → 320×240.
+function halve(src, w, h) {
+  half.width = w >> 1; half.height = h >> 1;
+  if ($('scaler').value === 'nearest') {
+    halfX.imageSmoothingEnabled = false;
+    halfX.drawImage(src, 0, 0, half.width, half.height);
+    return;
+  }
+  const tmp = halve.tmp || (halve.tmp = document.createElement('canvas'));
+  tmp.width = w; tmp.height = h;
+  const tx = tmp.getContext('2d', { willReadFrequently: true });
+  tx.drawImage(src, 0, 0);
+  const s = tx.getImageData(0, 0, w, h).data;
+  const out = halfX.createImageData(half.width, half.height), d = out.data;
+  for (let y = 0; y < half.height; y++) for (let x = 0; x < half.width; x++) {
+    const i = ((y * 2) * w + x * 2) * 4, j = i + w * 4, o = (y * half.width + x) * 4;
+    for (let c = 0; c < 3; c++) d[o + c] = (s[i + c] + s[i + 4 + c] + s[j + c] + s[j + 4 + c] + 2) >> 2;
+    d[o + 3] = 255;
+  }
+  halfX.putImageData(out, 0, 0);
+}
+
+// Without preserveDrawingBuffer the WebGL buffer reads as transparent on
+// frames DirPlayer did not redraw: keep the last frame that had pixels.
+const last = document.createElement('canvas');
+const lastX = last.getContext('2d', { willReadFrequently: true });
+const probe = document.createElement('canvas'); probe.width = probe.height = 4;
+const probeX = probe.getContext('2d', { willReadFrequently: true });
+let frames = 0, skipped = 0;
+function capture(src) {
+  probeX.clearRect(0, 0, 4, 4);
+  probeX.drawImage(src, 0, 0, 4, 4);
+  const a = probeX.getImageData(0, 0, 4, 4).data;
+  let any = false; for (let i = 3; i < a.length; i += 4) if (a[i]) { any = true; break; }
+  if (!any) { skipped++; return false; }
+  if (last.width !== src.width || last.height !== src.height) { last.width = src.width; last.height = src.height; }
+  lastX.drawImage(src, 0, 0); frames++;
+  return true;
+}
+
+function render(stage) {
+  if (!stage.width || !stage.height) return;
+  capture(stage);
+  const src = last, w = src.width, h = src.height;
+  if (!w || !h) return;
+  halve(src, w, h);
+  botX.fillStyle = '#000'; botX.fillRect(0, 0, 320, 240);
+  // Center if the stage is not exactly 640×480.
+  botX.drawImage(half, (320 - half.width) >> 1, (240 - half.height) >> 1);
+
+  const mode = $('topMode').value;
+  topX.fillStyle = '#000'; topX.fillRect(0, 0, 400, 240);
+  topX.imageSmoothingEnabled = $('scaler').value !== 'nearest';
+  topX.imageSmoothingQuality = 'high';
+  if (mode === 'zoom') {
+    const sx = Math.max(0, Math.min(w - 400, mouse.x - 200)), sy = Math.max(0, Math.min(h - 240, mouse.y - 120));
+    topX.drawImage(src, sx, sy, 400, 240, 0, 0, 400, 240);
+  } else if (mode === 'fit') {
+    topX.drawImage(half, 40, 0);
+  } else if (mode === 'fill') {
+    topX.drawImage(src, 0, 0, w, h, 0, 0, 400, 240);
+  }
+  $('stats').textContent = `stage ${w}×${h} → bottom ${half.width}×${half.height} (scale ${(half.width / w).toFixed(2)})` +
+    `  ·  top: ${mode}  ·  frames ${frames}`;
+}
+
+// The stage is WebGL without preserveDrawingBuffer, so read it inside the
+// iframe's own animation frame, right after DirPlayer has drawn it.
+function hook() {
+  const win = iframe.contentWindow;
+  if (!win || hooked === win) return;
+  hooked = win;
+  // The stage context is created when a movie loads: ask it to keep its
+  // drawing buffer so it can be read between DirPlayer's draws.
+  const proto = win.HTMLCanvasElement.prototype, orig = proto.getContext;
+  if (!orig.__mirror) {
+    proto.getContext = function (type, attrs) {
+      if (/webgl/.test(type) && this.dataset.dpStage) attrs = Object.assign({}, attrs, { preserveDrawingBuffer: true });
+      return orig.call(this, type, attrs);
+    };
+    proto.getContext.__mirror = true;
+  }
+  const tick = () => {
+    if (hooked !== win) return;
+    const c = stageCanvas(win);
+    if (c) { try { render(c); } catch (e) { $('stats').textContent = 'mirror error: ' + e.message; } }
+    win.requestAnimationFrame(tick);
+  };
+  win.requestAnimationFrame(tick);
+  win.addEventListener('pointermove', e => {
+    const c = stageCanvas(win); if (!c) return;
+    const r = c.getBoundingClientRect();
+    mouse = { x: (e.clientX - r.left) * c.width / r.width, y: (e.clientY - r.top) * c.height / r.height };
+  }, true);
+}
+iframe.addEventListener('load', hook);
+setInterval(hook, 500);
+
+// Touch on the bottom screen: forward as pointer events to the real stage.
+function forward(type, e) {
+  const win = iframe.contentWindow, c = win && stageCanvas(win);
+  if (!c) return;
+  const b = botC.getBoundingClientRect();
+  const bx = (e.clientX - b.left - 6) * 320 / (b.width - 12), by = (e.clientY - b.top - 6) * 240 / (b.height - 12);
+  const sx = (bx - ((320 - half.width) >> 1)) * c.width / half.width;
+  const sy = (by - ((240 - half.height) >> 1)) * c.height / half.height;
+  mouse = { x: sx, y: sy };
+  const r = c.getBoundingClientRect();
+  const init = { bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+                 button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : (e.buttons & 1),
+                 clientX: r.left + sx * r.width / c.width, clientY: r.top + sy * r.height / c.height,
+                 view: win };
+  c.dispatchEvent(new win.PointerEvent(type, init));
+  const mt = { pointerdown: 'mousedown', pointermove: 'mousemove', pointerup: 'mouseup' }[type];
+  c.dispatchEvent(new win.MouseEvent(mt, init));
+  if (type === 'pointerup') c.dispatchEvent(new win.MouseEvent('click', init));
+}
+botC.addEventListener('pointerdown', e => { botC.setPointerCapture(e.pointerId); forward('pointerdown', e); });
+botC.addEventListener('pointermove', e => forward('pointermove', e));
+botC.addEventListener('pointerup', e => forward('pointerup', e));
+</script>
+</body>
+</html>

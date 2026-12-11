@@ -37,6 +37,7 @@ Sweeps: 2026-12-11. The first pass looked at the install folder only. The second
 | [projector.md](projector.md) | `Mulle32.exe` internals and how `StartCD.dir` was carved out |
 | [dirplayer-plan.md](dirplayer-plan.md) | **How to play it in DirPlayer**: setup, files, next steps |
 | [dirplayer-compat.md](dirplayer-compat.md) | DirPlayer bugs found and fixed, known gaps, debug recipes |
+| [3ds-preview.md](3ds-preview.md) | How the game looks at 3DS resolution, and the live preview page |
 | `cd-sha1.txt`, `dirinfo-raw.txt` | Hashes of every CD file, and the raw chunk and member dump from `tools/dirinfo.py` |
 
 ## Tools on this machine
