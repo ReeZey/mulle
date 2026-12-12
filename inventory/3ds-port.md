@@ -57,7 +57,11 @@ These are in [`patches/dirplayer-0.8.1-native.patch`](../patches/dirplayer-0.8.1
 | Sound | `src/player/native_audio.rs`: native look-alikes for the Web Audio types `sound_channel.rs` uses (context, buffer, source, gain, panner, `ended` callbacks), on a small software mixer with a pluggable `AudioSink`. All of DirPlayer's sound logic (cue points, loops, `soundBusy`, playlists) is reused unchanged. MP3 sounds return an error natively, but Mulle Meck has none |
 | Frame loop | The browser loop's post-frame work (the `idle` event, the sound tick, `cuePassed` dispatch, tempo refresh) moved into `run_frame_epilogue()` / `refresh_tempo_after_frame()`, so native hosts run it too. Without it no cue point ever fired and the intro hung on the title |
 | Logging | 52 direct `web_sys::console::*` calls now go through the `console_log!/warn!/error!` macros. The direct calls abort a native build |
-| Text | `measure_text_native_styled`, `render_native_text_to_bitmap_with_caret` and `charPosToLoc` measurement have native fallbacks. **Text in system (TrueType) fonts is not drawn natively yet.** Bitmap-font text works. The system bitmap font loads from a PNG file (`install_system_font`) |
+| Text | `measure_text_native_styled`, `render_native_text_to_bitmap_with_caret` and `charPosToLoc` measurement have native fallbacks. The system bitmap font loads from a PNG file (`install_system_font`). A font the movie names but doesn't embed (the game's fields are Times 24) used to fall back to the 5×7 system font at every size; `src/player/font/ttf_native.rs` now rasterizes Liberation Serif/Sans (`install_ttf`, via `ab_glyph`) at the requested size into an ordinary bitmap-font atlas, built on first use in `get_or_load_font_with_id` and kept. Drawing, measuring, wrapping and hit-testing work on it unchanged. `MULLE_TTF=0` turns it off in `native/` |
+| Movie events | `prepareMovie`/`startMovie`/`stopMovie` go to the movie script first, as in Director (`player_invoke_movie_event`); the diploma's `gDir` object had swallowed its own `startMovie`, leaving `returnTo` empty, so Stäng tried to open `.DXR` |
+| Clock | `platform::now_ms()` replaces `js_sys::Date::now()` (the road's `updateStage` panicked natively) |
+| Storage | `storage_set` writes a `.tmp` file and renames it; the 3DS can't rename onto an existing file, so it removes the old one first |
+| Keyboard | `keyboard_events::editable_text_at(x, y)`: the text of the editable field under a point, for hosts with an on-screen keyboard |
 | Diagnostics | `src/player/mem_report.rs`, plus `BitmapManager::usage_by_depth` / `cache_stats` and `SoundChunk::data_len` |
 
 The front end drives the VM through the native test harness (`TestPlayer`). It calls `run_single_frame` + `run_frame_epilogue` at the movie's tempo, and yields to the async executor every frame, because spawned tasks such as sound decoding only run while the main future is pending.
@@ -77,6 +81,8 @@ Each change is general (no Mulle-specific code). Each was measured on the headle
 | **Media stays on disk.** `platform::ByteSource` gives random access to a file (in memory, or a `FileSource` on disk). `read_director_file_from_source` reads only the header and memory map up front and other chunks as they are parsed. Members' `BITD` and `sndS` data become `MediaBytes::Disk` ranges, read when an image is decoded or a sound starts. The native net layer no longer reads Director files, it records their path (`file_backed`), and the movie and cast loaders parse straight from disk | **31 MiB** |
 
 The slowest frame on the route (a movie switch) went from 354 ms to 55–130 ms, because loading a cast no longer decodes every image in it.
+
+**Shared casts are parsed once.** Every movie links the same external casts (`00`, `data`, `CDdata`), and `CastLib::preload` keeps parsed files in `dir_cache`. It stored them under the resolved URL (natively `…/Movies/Movies/00.cct`) but looked them up under the requested name (`…/Movies/00.cct`), so every switch read and parsed them again: about 25 ms of a 30–50 ms switch, 18 ms of it `CDdata` (1129 members). The cache is now keyed by the requested name. Switches after the first take 10–26 ms (was 31–50), memory is the same, and the five screens of a garage → door → junk yard → road route are pixel-identical.
 
 ### Binary size
 
@@ -103,7 +109,7 @@ Stripped x86-64 sizes of `mulle-native`, measured on the junk-yard route:
 | Lingo per frame | 0.26 ms median, 0.6 ms p95 | 83 ms at 12 fps | Fine even at 30–60× slower |
 | Stage compositing per frame (640×480, 32-bit, software) | 8.6 ms median, 11 ms p95 | 83 ms | Estimated 250–500 ms on the ARM11: 3–6× over |
 | Downscale to 320×240 | ~0.6 ms | — | Small |
-| Movie switch (load and link casts) | 55–130 ms (was 340–830 ms) | — | Estimated a few seconds on the ARM11, plus SD card reads |
+| Movie switch (load and link casts) | 10–26 ms, the first 35–110 ms (was 340–830 ms) | — | Estimated a few seconds on the ARM11, plus SD card reads |
 | Binary (x86-64, stripped) | **9.3 MB** (was 19.2 MB); 6.8 MB with `--profile small` | Code shares the 64 MB | With the 41 MiB peak heap, about 50 MB of 64. The ARM size is still to be measured |
 
 The ARM11 figures are estimates (a 268 MHz in-order ARM11 against a ~4.9 GHz Zen 3 core, roughly 30–60× slower for this code), not measurements. They should be replaced by real numbers from a 3DS build.
@@ -129,10 +135,11 @@ SD card layout (your own copy of the game, as for `native/`; copy `game/` with s
 | `/3ds/mulle/mulle-3ds.3dsx` | the app |
 | `/3ds/mulle/game/` | the game folder (`Movies/`, `Data/`, …); saves go to `game/Save/` |
 | `/3ds/mulle/charmap-system.png` | `native/assets/charmap-system.png` |
-| `/3ds/mulle/log.txt` | written by the app: warnings, boot line, status every 5 s |
+| `/3ds/mulle/LiberationSerif-Regular.ttf`, `LiberationSans-Regular.ttf` | `native/assets/` (SIL OFL, `LICENSE-Liberation.txt`); without them text in system fonts is tiny |
+| `/3ds/mulle/log.txt` | written by the app: warnings, boot line, status every 5 s. Buffered; flushed on errors, status lines, `[PANIC]`, `[OOM]` (a failed allocation, with the live heap) and exit |
 | `/3ds/dspfirm.cdc` | DSP firmware for sound, dumped from your own console (DSP1); without it the app runs silent |
 
-Controls: touch = mouse (double tap = double click), D-pad = arrow keys, A = Enter, B = Backspace, X = system keyboard (typed into the game), R = toggle a 1:1 view around the last tap (circle pad pans; for reading small text), START = quit. When the stylus lifts, the pointer moves off the stage one frame after the release, so the game's hand cursor and rollovers (doors that open on hover) go away, as when a mouse leaves the window. On the road (`05`) it stays put, because the car steers toward the pointer.
+Controls: touch = mouse (double tap = double click), D-pad = arrow keys, A = Enter, B = Backspace, X = system keyboard (typed at the caret), R = toggle a 1:1 view around the last tap (circle pad pans; for reading small text), START = quit. Tapping an editable field (a new player's name, a car's name) opens the system keyboard on its text; OK replaces the field's text through key presses, so the game's key scripts see each key. Before each tap the pointer hovers on the spot for one frame, because the album and camera ignore a click that "dragged in". When the stylus lifts, the pointer moves off the stage one frame after the release, so the game's hand cursor and rollovers (doors that open on hover) go away, as when a mouse leaves the window. On the road (`05`) it stays put, because the car steers toward the pointer.
 
 Login: a returning player **double-taps** their name; one tap only copies it into the name board. A new player taps the empty board, presses X, types, and presses A.
 
@@ -203,6 +210,6 @@ Fix: no input, queued event or `cuePassed` reaches a movie whose init is pending
 4. **Text.** Embed one small font and rasterize system-font fields with it (e.g. `fontdue`, pure Rust). The login name list and the diploma need it.
 5. ~~**The 3DS front end.**~~ Runs in Azahar (Old 3DS mode); see "The 3DS build" above. Not yet checked: real hardware, sound (Azahar needs a `dspfirm.cdc` on its SD card), and swkbd name entry.
 6. **Frame rate.** Scenes run at 9–14 fps in Azahar. Next: dirty rectangles (most frames change a small area), or composite straight at 320×240. Check on hardware first, since Azahar's timing is approximate.
-7. **Memory past the road.** Not yet measured: the destinations (`82`–`94`), saving cars (`06`), the diploma (`08`), and long sessions. The scene-change pause is movie parsing. The parsed score and cast indexes of linked files are the largest remaining items.
+7. **Memory past the road.** Not yet measured: the destinations (`82`–`94`), saving cars (`06`), the diploma (`08`), and long sessions. The scene-change pause is now parsing the new movie and its score (the shared casts are cached). The parsed score and cast indexes of linked files are the largest remaining items.
 
 Steps 1–3 can be developed and measured on the desktop with `native/`. The memory report and the headless scripts show progress against the 64 MB budget before any 3DS hardware is involved.

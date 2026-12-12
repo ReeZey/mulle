@@ -419,6 +419,13 @@ async fn headless(args: &[String]) {
                 let (x, y) = (it.next().unwrap() * 2, it.next().unwrap() * 2);
                 player.mouse_move(x, y).await;
             }
+            "down" | "up" => {
+                // `down X Y` / `up X Y`: a lone press or release, to replay a
+                // stylus drag (press, `move`s, release) as the 3DS sends it.
+                let mut it = rest.split_whitespace().map(|v| v.parse::<i32>().unwrap());
+                let (x, y) = (it.next().unwrap() * 2, it.next().unwrap() * 2);
+                if cmd == "down" { player.mouse_down(x, y).await } else { player.mouse_up(x, y).await }
+            }
             "slow" => {
                 // `slow N`: from here on, every frame takes at least N ms.
                 SLOW_MS.store(rest.trim().parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
@@ -456,6 +463,48 @@ async fn headless(args: &[String]) {
                 player.key_down(name, code).await;
                 step(1, &mut stats, &mut out).await;
                 player.key_up(name, code).await;
+            }
+            // rprof N: render the current frame N times and print the
+            // slowest sprites (time per draw).
+            "rprof" => {
+                let n: u32 = rest.parse().unwrap_or(20);
+                vm_rust::rendering::render_profile::enable();
+                let t = std::time::Instant::now();
+                vm_rust::player::reserve_player_mut(|p| {
+                    let (w, h) = (p.movie.rect.width() as u16, p.movie.rect.height() as u16);
+                    let mut bmp = vm_rust::player::bitmap::bitmap::Bitmap::new(
+                        w, h, 32, 32, 0,
+                        vm_rust::player::bitmap::bitmap::PaletteRef::BuiltIn(vm_rust::player::bitmap::bitmap::get_system_default_palette()),
+                    );
+                    for _ in 0..n {
+                        vm_rust::rendering::render_stage_to_bitmap(p, &mut bmp, None);
+                    }
+                });
+                let total = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                let rows = vm_rust::rendering::render_profile::take();
+                let sprites: f64 = rows.iter().map(|r| r.1 .0 as f64).sum::<f64>() / 1e6 / n as f64;
+                eprintln!("rprof stage {total:.2} ms/frame, sprites {sprites:.2}, other {:.2}", total - sprites);
+                for ((ch, lib, m, kind), (ns, draws)) in rows.iter().take(15) {
+                    let name = vm_rust::player::reserve_player_ref(|p| {
+                        p.movie.cast_manager.find_member_by_ref(&vm_rust::player::cast_lib::CastMemberRef { cast_lib: *lib, cast_member: *m })
+                            .map(|mm| mm.name.clone()).unwrap_or_default()
+                    });
+                    eprintln!("rprof  ch{ch:3} {lib}:{m:<4} {kind:<10} {:7.3} ms  {name}", *ns as f64 / 1e6 / *draws as f64);
+                }
+            }
+            // lprof N: run N frames with the Lingo sampling profiler on and
+            // print where the time went.
+            "lprof" => {
+                let n: usize = rest.parse().unwrap_or(100);
+                vm_rust::player::profiling::exact_start();
+                let k = stats.tick.len();
+                step(n, &mut stats, &mut out).await;
+                let ticks: f64 = stats.tick[k..].iter().map(|d| d.as_secs_f64() * 1000.0).sum();
+                let renders: f64 = stats.render[k..].iter().map(|d| d.as_secs_f64() * 1000.0).sum();
+                eprintln!("lprof {n} frames: tick {:.3} ms/frame, render {:.3} ms/frame", ticks / n as f64, renders / n as f64);
+                for line in vm_rust::player::profiling::exact_report(30).lines() {
+                    eprintln!("lprof {line}");
+                }
             }
             "shot" => {
                 let p = shots.join(format!("{rest}.png"));

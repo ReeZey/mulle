@@ -178,7 +178,10 @@ static LOGGER: Logger = Logger;
 
 /// Frames per NDSP buffer (~31 ms at 32728 Hz) and how many rotate.
 const WAVE_FRAMES: usize = 1024;
-const WAVES: usize = 6;
+/// 12 × 1024 frames ≈ 375 ms, room for the mixer's 250 ms lead: an Old 3DS
+/// frame often takes over 100 ms, and sound is only mixed between steps of
+/// it, so a shorter lead ran dry and the sound stuttered.
+const WAVES: usize = 12;
 
 type WaveBuf = Box<[u8], LinearAllocator>;
 
@@ -368,7 +371,11 @@ fn type_text(pending: &mut VecDeque<Input>, old: &str, new: &str) {
 /// Open the system keyboard on `text` and, on OK, put what was typed into the
 /// focused field in its place.
 fn edit_with_keyboard(keyboard: &mut SoftwareKeyboard, apt: &Apt, gfx: &Gfx, pending: &mut VecDeque<Input>, text: &str) {
-    keyboard.set_initial_text(Some(std::borrow::Cow::Owned(text.trim_end().to_string())));
+    // ctru-rs sizes the initial-text buffer by the string's byte length and
+    // ends it with a NUL inside that length: an empty string panics, and the
+    // last character is lost. Pass None for empty text and pad by one byte.
+    let shown = text.trim_end();
+    keyboard.set_initial_text((!shown.is_empty()).then(|| std::borrow::Cow::Owned(format!("{shown} "))));
     if let Ok((new, Button::Right)) = keyboard.launch(apt, gfx) {
         type_text(pending, text, &new);
     }
@@ -394,6 +401,7 @@ fn pad_key(keys: KeyPad) -> Vec<(&'static str, u16)> {
 // ---- Stage → bottom screen ----
 
 static COMPOSITE_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BLIT_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What the bottom screen shows of the 640×480 stage.
 #[derive(Clone, Copy)]
@@ -430,54 +438,69 @@ fn draw(stage: &mut Option<Bitmap>, fb: *mut u8, view: &mut View) {
         render_stage_to_bitmap(player, bmp, None);
     });
     COMPOSITE_US.fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
-    let bmp = stage.as_ref().unwrap();
+    // Mix sound between rendering and the copy: a slow frame otherwise
+    // outlasts the queued audio.
+    vm_rust::player::native_audio::pump();
+    let t = Instant::now();
+    blit(stage.as_ref().unwrap(), fb, view);
+    BLIT_US.fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Output rows per band in [`blit`].
+const BAND: usize = 8;
+
+/// Copy the 32-bit RGBA stage to the bottom screen's framebuffer (BGR8,
+/// rotated: column-major, bottom row first), halving a 640×480 stage.
+///
+/// The framebuffer runs down columns and the stage along rows, so one of the
+/// two is walked with a stride. Walking the stage by columns (5 KB per step)
+/// missed the Old 3DS's 16 KB data cache on every read: about 40 ms a frame on
+/// hardware, though Azahar doesn't show it. Bands of [`BAND`] output rows keep
+/// the stage rows being read (one 32-byte cache line each) in the cache until
+/// all of a line's pixels are used; the framebuffer gets 24-byte runs.
+fn blit(bmp: &Bitmap, fb: *mut u8, view: &mut View) {
     let (sw, sh) = (bmp.width as usize, bmp.height as usize);
     view.clamp(sw as i32, sh as i32);
     let src = &bmp.data;
+    assert!(src.len() >= sw * sh * 4);
     let fb = unsafe { std::slice::from_raw_parts_mut(fb, 320 * 240 * 3) };
-    let px = |x: usize, y: usize| -> usize { (y * sw + x) * 4 };
-    if view.zoom || (sw <= 320 && sh <= 240) {
-        let (ox, oy) = if view.zoom { (view.ox as usize, view.oy as usize) } else { (0, 0) };
+    // Little-endian RGBA as one word: R in the low byte.
+    let word = |i: usize| -> u32 { unsafe { (src.as_ptr().add(i * 4) as *const u32).read_unaligned() } };
+    #[inline(always)]
+    fn put(col: &mut [u8], o: usize, v: u32) {
+        col[o] = (v >> 16) as u8;
+        col[o + 1] = (v >> 8) as u8;
+        col[o + 2] = v as u8;
+    }
+    // Per-byte average of two pixels, rounding down, in one word.
+    #[inline(always)]
+    fn avg(a: u32, b: u32) -> u32 {
+        (a & b) + (((a ^ b) & 0xFEFE_FEFE) >> 1)
+    }
+    let halve = !view.zoom && sw == 640 && sh == 480;
+    let one_to_one = view.zoom || (sw <= 320 && sh <= 240);
+    let (ox, oy) = if view.zoom { (view.ox as usize, view.oy as usize) } else { (0, 0) };
+    for y0 in (0..240).step_by(BAND) {
         for x in 0..320usize {
             let col = &mut fb[x * 720..x * 720 + 720];
-            for y in 0..240usize {
+            for y in y0..y0 + BAND {
                 let o = (239 - y) * 3;
-                let (sx, sy) = (ox + x, oy + y);
-                if sx < sw && sy < sh {
-                    let i = px(sx, sy);
-                    col[o] = src[i + 2];
-                    col[o + 1] = src[i + 1];
-                    col[o + 2] = src[i];
+                if halve {
+                    let a = (y * 2) * sw + x * 2;
+                    let top = avg(word(a), word(a + 1));
+                    let bottom = avg(word(a + sw), word(a + sw + 1));
+                    put(col, o, avg(top, bottom));
+                } else if one_to_one {
+                    let (sx, sy) = (ox + x, oy + y);
+                    if sx < sw && sy < sh {
+                        put(col, o, word(sy * sw + sx));
+                    } else {
+                        col[o..o + 3].fill(0);
+                    }
                 } else {
-                    col[o..o + 3].fill(0);
+                    // Other stage sizes: nearest pixel.
+                    put(col, o, word((y * sh / 240) * sw + x * sw / 320));
                 }
-            }
-        }
-    } else if sw == 640 && sh == 480 {
-        // Exact 2×2 box average with shifts: the ARM11 has no divide instruction.
-        for x in 0..320usize {
-            let col = &mut fb[x * 720..x * 720 + 720];
-            for y in 0..240usize {
-                let a = px(x * 2, y * 2);
-                let b = a + sw * 4;
-                let o = (239 - y) * 3;
-                for c in 0..3 {
-                    let sum = src[a + c] as u32 + src[a + 4 + c] as u32 + src[b + c] as u32 + src[b + 4 + c] as u32;
-                    col[o + 2 - c] = (sum >> 2) as u8;
-                }
-            }
-        }
-    } else {
-        // Other stage sizes: nearest pixel.
-        for x in 0..320usize {
-            let col = &mut fb[x * 720..x * 720 + 720];
-            let sx = x * sw / 320;
-            for y in 0..240usize {
-                let i = px(sx, y * sh / 240);
-                let o = (239 - y) * 3;
-                col[o] = src[i + 2];
-                col[o + 1] = src[i + 1];
-                col[o + 2] = src[i];
             }
         }
     }
@@ -581,7 +604,7 @@ fn main() {
 
     match NdspSink::new() {
         Some(sink) => {
-            vm_rust::player::native_audio::set_lead_time(0.1);
+            vm_rust::player::native_audio::set_lead_time(0.25);
             vm_rust::player::native_audio::set_sink(Box::new(sink));
         }
         None => println!("No sound (NDSP failed; is the DSP firmware dumped?)"),
@@ -756,14 +779,16 @@ fn main() {
         if report.elapsed() >= Duration::from_secs(5) {
             let fps = frames as f64 / report.elapsed().as_secs_f64();
             let line = format!(
-                "{:3.1}fps lingo {:4.0}ms draw {:4.0}ms (stage {:4.0}) heap {:4.1}/{:4.1}M f{}",
+                "{:3.1}fps lingo {:4.0}ms draw {:4.0}ms (stage {:4.0} blit {:3.0}) heap {:4.1}/{:4.1}M f{} {}",
                 fps,
                 tick_ms / frames as f64,
                 draw_ms / frames as f64,
                 COMPOSITE_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames as f64,
+                BLIT_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames as f64,
                 mib(LIVE.load(std::sync::atomic::Ordering::Relaxed)),
                 mib(PEAK.load(std::sync::atomic::Ordering::Relaxed)),
                 vm_rust::player::reserve_player_ref(|p| p.movie.current_frame),
+                vm_rust::player::reserve_player_ref(|p| p.movie.file_name.clone()),
             );
             println!("{line}");
             log_line(&line);
