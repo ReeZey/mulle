@@ -30,6 +30,7 @@ player/                   DirPlayer 0.8.1 web build (from the AppImage's app.asa
 third_party/original-player-0.8.1/   untouched originals of those two files
 third_party/dirplayer-rs/            source clone, branch mulle-fixes (tag v0.8.1 + patch)
 patches/dirplayer-0.8.1-mulle.patch  the same changes as a patch
+patches/dirplayer-0.8.1-native.patch native-build changes on top (see 3ds-port.md)
 play.html                 writes the recent-movie entry into localStorage
 tools/serve.py            static server for the project root (127.0.0.1 only):
                           case-insensitive names, backslash paths, .cst/.cct→.cxt and

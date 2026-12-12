@@ -1,0 +1,42 @@
+[package]
+name = "mulle-3ds"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Nintendo 3DS front end for DirPlayer running Mulle Meck (Old 3DS target)"
+
+[dependencies]
+vm-rust = { path = "../third_party/dirplayer-rs/vm-rust", default-features = false }
+# Cargo.lock pins ctru-rs (and the ctru-sys that pthread-3ds pulls from the
+# same repository) to 53883e1. Later master enables the `allocator_ext`
+# feature, which current nightlies removed. A `rev =` here would split
+# ctru-sys into two copies.
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+ctru-sys = { git = "https://github.com/rust3ds/ctru-rs" }
+url = "2.4.1"
+log = "0.4.22"
+
+[patch.crates-io]
+# radium 0.7 (via bitvec) assumes 64-bit atomics on unknown targets.
+radium = { path = "vendor/radium" }
+# binary_rw 4.1 reads isize/usize as 8 bytes unless the target is wasm32;
+# the vendored copy keys that on pointer width instead.
+binary_rw = { path = "vendor/binary_rw" }
+
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Not "abort": cargo-3ds builds std with `-Z build-std=std,test`, which leaves
+# out the panic_abort runtime.
+debug = "line-tables-only"
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.vm-rust]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
