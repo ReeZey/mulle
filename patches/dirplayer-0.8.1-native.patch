@@ -1,5 +1,5 @@
 diff --git a/vm-rust/Cargo.toml b/vm-rust/Cargo.toml
-index f0a3b59..3d96dad 100644
+index f0a3b59..002ddf1 100644
 --- a/vm-rust/Cargo.toml
 +++ b/vm-rust/Cargo.toml
 @@ -11,9 +11,16 @@ edition = "2024"
@@ -29,7 +29,7 @@ index f0a3b59..3d96dad 100644
  rand = { version = "0.9", features = ["small_rng"] }
  getrandom = { version = "0.3", features = ["wasm_js"] }
  base64 = "0.22"
-@@ -73,10 +80,24 @@ lasso = "0.7.3"
+@@ -73,10 +80,29 @@ lasso = "0.7.3"
  [dev-dependencies]
  wasm-bindgen-test = "0.3.34"
  
@@ -51,6 +51,11 @@ index f0a3b59..3d96dad 100644
 +async-lock = { version = "3", optional = true }
 +async-executor = { version = "1.13", optional = true }
 +futures-lite = { version = "2", optional = true }
++
++# Native builds: rasterizes TrueType fonts for text in system fonts (the
++# browser uses Canvas2D). See src/player/font/ttf_native.rs.
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++ab_glyph = "0.2"
 +
  [dependencies.web-sys]
  version = "=0.3.85"
@@ -244,6 +249,21 @@ index 17f870f..a984d29 100644
          }
          "STXT" => return Ok(Chunk::Text(TextChunk::read(&mut chunk_reader)?)),
          "RTE1" => {
+diff --git a/vm-rust/src/director/chunks/score.rs b/vm-rust/src/director/chunks/score.rs
+index bad7d66..23424dc 100644
+--- a/vm-rust/src/director/chunks/score.rs
++++ b/vm-rust/src/director/chunks/score.rs
+@@ -2032,7 +2032,9 @@ impl ScoreChunk {
+                                                     secondaries.push(secondary);
+                                                     found_valid_behavior = true;
+                                                 } else {
+-                                                    warn!("    ⏭️ Skipping invalid behavior {}: cast={}/{}", 
++                                                    // Empty behavior slots are routine (03.DXR has
++                                                    // 4140): too common for a warning.
++                                                    debug!("    ⏭️ Skipping invalid behavior {}: cast={}/{}", 
+                                                         behavior_idx + 1, cast_lib, cast_member);
+                                                 }
+                                             }
 diff --git a/vm-rust/src/director/chunks/sound.rs b/vm-rust/src/director/chunks/sound.rs
 index e94ec29..3259ffe 100644
 --- a/vm-rust/src/director/chunks/sound.rs
@@ -641,10 +661,10 @@ index ebea867..0acd96c 100644
  use num::ToPrimitive;
 diff --git a/vm-rust/src/platform.rs b/vm-rust/src/platform.rs
 new file mode 100644
-index 0000000..1d88f7a
+index 0000000..ab29e43
 --- /dev/null
 +++ b/vm-rust/src/platform.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,257 @@
 +//! Host services that differ between the browser build and native builds
 +//! (desktop front end, Nintendo 3DS port).
 +//!
@@ -716,6 +736,22 @@ index 0000000..1d88f7a
 +    Some(dir.join(format!("{safe}.json")))
 +}
 +
++/// Wall-clock milliseconds since the Unix epoch (`Date.now()` in the browser).
++/// Calling `js_sys::Date::now()` on a native target panics.
++pub fn now_ms() -> f64 {
++    #[cfg(target_arch = "wasm32")]
++    {
++        js_sys::Date::now()
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_secs_f64() * 1000.0)
++            .unwrap_or(0.0)
++    }
++}
++
 +pub fn storage_get(key: &str) -> Option<String> {
 +    #[cfg(target_arch = "wasm32")]
 +    {
@@ -725,7 +761,12 @@ index 0000000..1d88f7a
 +    }
 +    #[cfg(not(target_arch = "wasm32"))]
 +    {
-+        std::fs::read_to_string(storage_path(key)?).ok()
++        // A save interrupted between removing the old file and the rename
++        // (see `storage_set`) leaves only the complete `.tmp`.
++        let path = storage_path(key)?;
++        std::fs::read_to_string(&path)
++            .or_else(|_| std::fs::read_to_string(path.with_extension("tmp")))
++            .ok()
 +    }
 +}
 +
@@ -742,8 +783,20 @@ index 0000000..1d88f7a
 +        let Some(path) = storage_path(key) else { return Ok(()) };
 +        // Write then rename, so a power cut (3DS battery) never leaves half a save.
 +        let tmp = path.with_extension("tmp");
-+        std::fs::write(&tmp, value).map_err(|_| ())?;
-+        std::fs::rename(&tmp, &path).map_err(|_| ())
++        if let Err(e) = std::fs::write(&tmp, value) {
++            log::error!("storage: writing {} failed: {e}", tmp.display());
++            return Err(());
++        }
++        // The 3DS SD card (FSUSER_RenameFile) won't rename onto an existing
++        // file, unlike POSIX and Windows: remove the old save first. Until the
++        // rename, `storage_get` reads the `.tmp`.
++        if std::fs::rename(&tmp, &path).is_ok() {
++            return Ok(());
++        }
++        let _ = std::fs::remove_file(&path);
++        std::fs::rename(&tmp, &path).map_err(|e| {
++            log::error!("storage: renaming {} failed: {e}", tmp.display());
++        })
 +    }
 +}
 +
@@ -870,7 +923,7 @@ index 0000000..1d88f7a
 +    }
 +}
 diff --git a/vm-rust/src/player/bitmap/bitmap.rs b/vm-rust/src/player/bitmap/bitmap.rs
-index 155eb85..c3ac729 100644
+index 155eb85..6836451 100644
 --- a/vm-rust/src/player/bitmap/bitmap.rs
 +++ b/vm-rust/src/player/bitmap/bitmap.rs
 @@ -46,9 +46,7 @@ impl PaletteRef {
@@ -897,8 +950,76 @@ index 155eb85..c3ac729 100644
                                  oob_warned = true;
                              }
                              continue;
+@@ -1287,10 +1285,67 @@ pub fn resolve_color_ref(
+ /// For 4-bit bitmaps returns 16 entries, for 8-bit returns 256 entries.
+ /// This avoids calling `resolve_color_ref` per-pixel in hot loops.
+ #[inline]
++thread_local! {
++    /// Palette tables built during one stage render, when enabled. See
++    /// [`PaletteTableScope`].
++    static PALETTE_TABLES: std::cell::RefCell<Option<Vec<((PaletteRef, u8), Vec<(u8, u8, u8)>)>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// While alive, [`resolve_palette_table`] memoizes its tables. Every sprite
++/// draw resolves all 256 entries of its palette, which on an Old 3DS added
++/// up to several milliseconds a frame; palettes can't change while one frame
++/// is being composited, so the renderer holds one of these for the length of
++/// a stage render. Nested scopes (film loops) share the outer one.
++pub struct PaletteTableScope(bool);
++
++impl PaletteTableScope {
++    pub fn new() -> PaletteTableScope {
++        PALETTE_TABLES.with(|t| {
++            let mut t = t.borrow_mut();
++            let outer = t.is_none();
++            if outer {
++                *t = Some(Vec::new());
++            }
++            PaletteTableScope(outer)
++        })
++    }
++}
++
++impl Drop for PaletteTableScope {
++    fn drop(&mut self) {
++        if self.0 {
++            PALETTE_TABLES.with(|t| *t.borrow_mut() = None);
++        }
++    }
++}
++
+ pub fn resolve_palette_table(
+     palettes: &PaletteMap,
+     palette_ref: &PaletteRef,
+     original_bit_depth: u8,
++) -> Vec<(u8, u8, u8)> {
++    let cached = PALETTE_TABLES.with(|t| {
++        t.borrow().as_ref().and_then(|v| {
++            v.iter().find(|(k, _)| k.0 == *palette_ref && k.1 == original_bit_depth).map(|(_, tab)| tab.clone())
++        })
++    });
++    if let Some(table) = cached {
++        return table;
++    }
++    let table = build_palette_table(palettes, palette_ref, original_bit_depth);
++    PALETTE_TABLES.with(|t| {
++        if let Some(v) = t.borrow_mut().as_mut() {
++            v.push(((palette_ref.clone(), original_bit_depth), table.clone()));
++        }
++    });
++    table
++}
++
++fn build_palette_table(
++    palettes: &PaletteMap,
++    palette_ref: &PaletteRef,
++    original_bit_depth: u8,
+ ) -> Vec<(u8, u8, u8)> {
+     // Always resolve all 256 entries. The internal bit_depth may be wider
+     // than original_bit_depth (e.g. 1-bit stored as 8-bit), so
 diff --git a/vm-rust/src/player/bitmap/drawing.rs b/vm-rust/src/player/bitmap/drawing.rs
-index e5ff13c..2d9e7df 100644
+index e5ff13c..1540743 100644
 --- a/vm-rust/src/player/bitmap/drawing.rs
 +++ b/vm-rust/src/player/bitmap/drawing.rs
 @@ -47,6 +47,36 @@ pub struct CopyPixelsParams<'a> {
@@ -977,7 +1098,26 @@ index e5ff13c..2d9e7df 100644
          for y in y1..y2 {
              for x in x1..x2 {
                  let blended_color = if alpha == 1.0 {
-@@ -2354,7 +2409,7 @@ impl Bitmap {
+@@ -957,6 +1012,18 @@ impl Bitmap {
+         if alpha == 0.0 {
+             return;
+         }
++        // A pattern of one colour (pattern 1 is solid black = all foreColor,
++        // the common case) is a plain fill: take fill_rect's row fast path
++        // rather than testing a bit per pixel. A full-stage solid shape cost
++        // ~1.2 ms per frame on desktop, ~130 ms on an Old 3DS.
++        if fore == back || pattern.iter().all(|&r| r == 0xFF) {
++            self.fill_rect(x1, y1, x2, y2, fore, palettes, alpha);
++            return;
++        }
++        if pattern.iter().all(|&r| r == 0x00) {
++            self.fill_rect(x1, y1, x2, y2, back, palettes, alpha);
++            return;
++        }
+         for y in y1..y2 {
+             let row = pattern[(y - y1).rem_euclid(8) as usize];
+             for x in x1..x2 {
+@@ -2354,7 +2421,7 @@ impl Bitmap {
              && ((ink == 0 && src.original_bit_depth <= 8)
                  || (ink == 8 && (src.original_bit_depth <= 8 || (src.original_bit_depth == 32 && !src.use_alpha))));
  
@@ -986,7 +1126,7 @@ index e5ff13c..2d9e7df 100644
  
          // ----------------------------------------------------------
          // 32-bit matte key color:
-@@ -2370,7 +2425,26 @@ impl Bitmap {
+@@ -2370,7 +2437,26 @@ impl Bitmap {
                  None
              };
  
@@ -1014,7 +1154,7 @@ index e5ff13c..2d9e7df 100644
              let width = src.width as usize;
              let height = src.height as usize;
  
-@@ -2426,6 +2500,19 @@ impl Bitmap {
+@@ -2426,6 +2512,19 @@ impl Bitmap {
                  if y + 1 < height { stack.push((x, y + 1)); }
              }
  
@@ -1034,7 +1174,7 @@ index e5ff13c..2d9e7df 100644
              matte_mask = Some(mask);
          }
  
-@@ -2582,6 +2669,114 @@ impl Bitmap {
+@@ -2582,6 +2681,114 @@ impl Bitmap {
              }
          }
  
@@ -1149,7 +1289,7 @@ index e5ff13c..2d9e7df 100644
          // ---------------- Pixel loop ----------------
          // Invalidate the cached matte ONCE for the whole blit. `set_pixel_fast`
          // used to do this per pixel. (The early-return fast paths above each
-@@ -2600,65 +2795,82 @@ impl Bitmap {
+@@ -2600,65 +2807,82 @@ impl Bitmap {
                  // ----------------------------------------------------------
                  // SPRITE ROTATION & SKEW: Apply transforms to destination coordinates
                  // ----------------------------------------------------------
@@ -1281,6 +1421,60 @@ index e5ff13c..2d9e7df 100644
                  if src_rect.left > src_max_x || src_rect.top > src_max_y {
                      continue;
                  }
+@@ -4185,6 +4409,53 @@ impl Bitmap {
+                     self.fill_rect(x1, y1, x2, y2, fg_rgb, palettes, alpha);
+                 }
+             }
++        } else if filled
++            && matches!(shape_info.shape_type, ShapeType::Rect | ShapeType::Unknown)
++            && (sprite.ink == 2 || sprite.ink == 36)
++            && self.bit_depth == 32
++            && fg_rgb == resolve_color_ref(palettes, &sprite.bg_color, &self.palette_ref, self.original_bit_depth)
++        {
++            // A filled rectangle (border included) is foreColor throughout; in
++            // a background-transparent ink, foreColor = bgColor makes every
++            // pixel transparent, so nothing is drawn. Mulle Meck's car-album
++            // frame (06, 476×350, ink 36, white on white) went through the
++            // general path below, a whole-shape temp bitmap composited pixel
++            // by pixel: ~1.3 ms per frame on desktop, ~150 ms on an Old 3DS.
++        } else if !filled
++            && matches!(shape_info.shape_type, ShapeType::Rect | ShapeType::Unknown)
++            && (sprite.ink == 2 || sprite.ink == 36)
++            && x2 - x1 > 2 * thickness.max(0)
++            && y2 - y1 > 2 * thickness.max(0)
++            && resolve_color_ref(palettes, &sprite.bg_color, &self.palette_ref, self.original_bit_depth) == (255, 255, 255)
++        {
++            // Unfilled rectangle in a background-transparent ink (Mulle Meck's
++            // name box outline: 282×332, ink 36). The general path below draws
++            // it into a white temp bitmap the size of the whole shape and
++            // composites all of it, though every interior pixel is white =
++            // bgColor and so skipped by the ink: on an Old 3DS that cost about
++            // 100 ms a frame. Composite only the border strips, each a solid
++            // fill of foreColor, with the same ink, blend and colours.
++            let t = thickness.max(0);
++            let strips = [
++                (x1, y1, x2, y1 + t),         // top
++                (x1, y2 - t, x2, y2),         // bottom
++                (x1, y1 + t, x1 + t, y2 - t), // left
++                (x2 - t, y1 + t, x2, y2 - t), // right
++            ];
++            let mut params = HashMap::new();
++            params.insert("blend".into(), Datum::Int(sprite.blend as i32));
++            params.insert("ink".into(), Datum::Int(sprite.ink as i32));
++            params.insert("color".into(), Datum::ColorRef(sprite.color.clone()));
++            params.insert("bgColor".into(), Datum::ColorRef(sprite.bg_color.clone()));
++            for (l, tp, r, b) in strips {
++                let (w, h) = (r - l, b - tp);
++                if w <= 0 || h <= 0 {
++                    continue;
++                }
++                let mut temp = Bitmap::new(w as u16, h as u16, self.bit_depth, self.original_bit_depth, 0, self.palette_ref.clone());
++                temp.fill_rect(0, 0, w, h, fg_rgb, palettes, 1.0);
++                self.copy_pixels(palettes, &temp, IntRect::from(l, tp, r, b), IntRect::from_tuple((0, 0, w, h)), &params, None);
++            }
+         } else {
+             // Non-copy ink: use temp bitmap + copy_pixels for proper ink handling
+             let w = (x2 - x1).max(1);
 diff --git a/vm-rust/src/player/bitmap/manager.rs b/vm-rust/src/player/bitmap/manager.rs
 index e55d172..c6f0fb6 100644
 --- a/vm-rust/src/player/bitmap/manager.rs
@@ -1600,10 +1794,10 @@ index bbb762e..6f03b74 100644
                  }
                  return Err(err);
 diff --git a/vm-rust/src/player/cast_lib.rs b/vm-rust/src/player/cast_lib.rs
-index 37705d7..25c92e9 100644
+index 37705d7..1272ca9 100644
 --- a/vm-rust/src/player/cast_lib.rs
 +++ b/vm-rust/src/player/cast_lib.rs
-@@ -148,26 +148,30 @@ impl CastLib {
+@@ -148,29 +148,38 @@ impl CastLib {
              if !net_manager.is_task_done(Some(task_id)) {
                  net_manager.await_task(task_id).await;
              }
@@ -1617,7 +1811,7 @@ index 37705d7..25c92e9 100644
 +                &task.resolved_url.to_string(),
 +                &get_base_url(&task.resolved_url).to_string(),
 +            );
-+            self.on_cast_preload_result(parsed, &task.resolved_url, bitmap_manager, dir_cache);
++            self.on_cast_preload_result(parsed, &file_name, &task.resolved_url, bitmap_manager, dir_cache);
 +            if self.state == CastLibState::Loaded {
 +                // Parsed into `dir_cache`; the raw bytes are not read again.
 +                net_manager.release_task_data(task_id);
@@ -1625,10 +1819,15 @@ index 37705d7..25c92e9 100644
          }
      }
  
++    /// `requested` is the name `preload` looks the cache up by. It is also
++    /// the cache key: the resolved URL can differ from it (the native
++    /// resolver's path), and keying by that made every later movie that
++    /// shares the cast miss the cache and parse the file again.
      fn on_cast_preload_result(
          &mut self,
 -        result: &NetResult,
 +        parsed: Option<Result<DirectorFile, String>>,
++        requested: &str,
          resolved_url: &Url,
          bitmap_manager: &mut BitmapManager,
          dir_cache: &mut HashMap<Box<str>, DirectorFile>,
@@ -1642,9 +1841,14 @@ index 37705d7..25c92e9 100644
 -            );
 +        if let Some(cast_file) = parsed {
              if let Ok(cast_file) = cast_file {
-                 dir_cache.insert(load_file_name.into(), cast_file);
-                 let cast_file = dir_cache.get(load_file_name).unwrap();
-@@ -255,6 +259,20 @@ impl CastLib {
+-                dir_cache.insert(load_file_name.into(), cast_file);
+-                let cast_file = dir_cache.get(load_file_name).unwrap();
++                dir_cache.insert(requested.into(), cast_file);
++                let cast_file = dir_cache.get(requested).unwrap();
+                 self.load_from_dir_file(&cast_file, load_file_name, bitmap_manager);
+                 // We return here because the function `load_from_dir_file()`
+                 // has changed our `state` to `Loaded` and we want to keep this.
+@@ -255,6 +264,20 @@ impl CastLib {
      }
  
  
@@ -1665,7 +1869,7 @@ index 37705d7..25c92e9 100644
      fn clear(&mut self) {
          // Clear regardless of state. The previous early-return-when-not-Loaded
          // guard left stale members in place when a swap-in-place reload went
-@@ -387,12 +405,8 @@ impl CastLib {
+@@ -387,12 +410,8 @@ impl CastLib {
              );
          }
          let count = map.len();
@@ -1680,7 +1884,7 @@ index 37705d7..25c92e9 100644
          Ok(count)
      }
  
-@@ -403,8 +417,7 @@ impl CastLib {
+@@ -403,8 +422,7 @@ impl CastLib {
          let Some(key) = self.saved_texts_key() else {
              return;
          };
@@ -1690,7 +1894,7 @@ index 37705d7..25c92e9 100644
              return;
          };
          let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
-@@ -462,6 +475,7 @@ impl CastLib {
+@@ -462,6 +480,7 @@ impl CastLib {
          load_file_name: &str,
          bitmap_manager: &mut BitmapManager,
      ) {
@@ -1698,7 +1902,7 @@ index 37705d7..25c92e9 100644
          self.clear();
          // TODO file.parseScripts
  
-@@ -517,6 +531,9 @@ impl CastLib {
+@@ -517,6 +536,9 @@ impl CastLib {
          self.palette_id_offset = cast_def.palette_id_offset;
          self.font_table = font_table.clone();
          self.state = CastLibState::Loaded;
@@ -1708,7 +1912,7 @@ index 37705d7..25c92e9 100644
          for (id, member_def) in &cast_def.members {
              self.insert_member(
                  *id,
-@@ -631,7 +648,7 @@ impl CastLib {
+@@ -631,7 +653,7 @@ impl CastLib {
              )),
              "text" => Ok(CastMember::new(
                  number,
@@ -1717,7 +1921,7 @@ index 37705d7..25c92e9 100644
              )),
              "bitmap" => {
                  let bitmap = Bitmap::new(
-@@ -720,9 +737,9 @@ impl CastLib {
+@@ -720,9 +742,9 @@ impl CastLib {
              // this way instead of authoring it in the cast.
              "physics" => Ok(CastMember::new(
                  number,
@@ -2100,7 +2304,7 @@ index 9d1fa62..e7aa2a2 100644
          }
      }
 diff --git a/vm-rust/src/player/events.rs b/vm-rust/src/player/events.rs
-index 89bfa9d..f3275d1 100644
+index 89bfa9d..02dc6df 100644
 --- a/vm-rust/src/player/events.rs
 +++ b/vm-rust/src/player/events.rs
 @@ -1,4 +1,4 @@
@@ -2109,18 +2313,83 @@ index 89bfa9d..f3275d1 100644
  use itertools::Itertools;
  use log::{warn, debug};
  
-@@ -257,9 +257,7 @@ pub async fn player_invoke_event_to_instances(
+@@ -233,7 +233,7 @@ pub async fn player_invoke_event_to_instances(
+ 
+     let mut handled = false;
+     for (script_instance_ref, handler_ref) in recv_instance_handlers {
+-        match player_call_script_handler(Some(script_instance_ref), handler_ref, args).await {
++        match player_call_script_handler(Some(script_instance_ref.clone()), handler_ref, args).await {
+             Ok(scope) => {
+                 if !scope.passed {
+                     handled = true;
+@@ -257,9 +257,25 @@ pub async fn player_invoke_event_to_instances(
                      // Dump bytecode execution history before the error
                      crate::player::bytecode::handler_manager::dump_execution_history_on_error(&err.message);
                      // Log the error to console
 -                    web_sys::console::error_1(
 -                        &format!("⚠ Error in handler '{}': {}", handler_name, err.message).into()
 -                    );
-+                    crate::console_error!("{}", format!("⚠ Error in handler '{}': {}", handler_name, err.message));
++                    // Name the behavior and its sprite: the scope stack is
++                    // already unwound when on_script_error prints it.
++                    let who = reserve_player_mut(|player| {
++                        let inst = player.allocator.get_script_instance_opt(&script_instance_ref);
++                        let script = inst
++                            .and_then(|i| player.movie.cast_manager.get_script_by_ref(&i.script))
++                            .map(|s| s.name.clone())
++                            .unwrap_or_else(|| "?".to_string());
++                        let sprite = crate::player::script::script_get_prop_opt(
++                            player, &script_instance_ref, Symbol::from_str("spriteNum"),
++                        )
++                        .map(|r| match player.get_datum(&r) {
++                            Datum::Int(n) => n.to_string(),
++                            _ => "?".to_string(),
++                        })
++                        .unwrap_or_else(|| "?".to_string());
++                        format!("{} on sprite {}", script, sprite)
++                    });
++                    crate::console_error!("{}", format!("⚠ Error in handler '{}' of {}: {}", handler_name, who, err.message));
                      // Report to player's error handler
                      reserve_player_mut(|player| {
                          player.on_script_error(&err);
-@@ -741,7 +739,8 @@ pub async fn dispatch_w3d_timer_events() {
+@@ -519,12 +535,27 @@ pub async fn player_invoke_global_event(
+     handler_name: Symbol,
+     args: &Vec<DatumRef>,
+ ) -> Result<DatumRef, ScriptError> {
+-    with_event_scope(player_invoke_global_event_inner(handler_name.as_str(), args)).await
++    with_event_scope(player_invoke_global_event_inner(handler_name.as_str(), args, true)).await
++}
++
++/// `prepareMovie`, `startMovie` and `stopMovie`: Director sends these to the
++/// movie's scripts, never to objects that merely sit in global variables.
++/// `player_invoke_global_event` offers an event to those objects first and
++/// stops if one handles it, so a movie whose global manager object has its
++/// own `on startMovie` lost its movie script's handler. Mulle Meck's diploma
++/// (`08`) then never recorded which scene to return to, and its close button
++/// tried to go to a movie with no name.
++pub async fn player_invoke_movie_event(
++    handler_name: Symbol,
++    args: &Vec<DatumRef>,
++) -> Result<DatumRef, ScriptError> {
++    with_event_scope(player_invoke_global_event_inner(handler_name.as_str(), args, false)).await
+ }
+ 
+ async fn player_invoke_global_event_inner(
+     handler_name: &str,
+     args: &Vec<DatumRef>,
++    include_globals: bool,
+ ) -> Result<DatumRef, ScriptError> {
+     // First stage behavior script
+     // Then frame behavior script
+@@ -535,7 +566,7 @@ async fn player_invoke_global_event_inner(
+     let active_instance_scripts = reserve_player_mut(|player| {
+         let mut active_instance_scripts: Vec<ScriptInstanceRef> = vec![];
+         active_instance_scripts.extend(player.active_stage_script_instance_ids());
+-        for global in player.get_hydrated_globals().values() {
++        for global in player.get_hydrated_globals().values().filter(|_| include_globals) {
+             match global {
+                 Datum::VarRef(VarRef::ScriptInstance(script_instance_ref)) => {
+                     active_instance_scripts.push(script_instance_ref.clone());
+@@ -741,7 +772,8 @@ pub async fn dispatch_w3d_timer_events() {
  /// state so every reader sees the same time.
  pub async fn tick_w3d_animations() {
      use crate::player::cast_member::CastMemberType;
@@ -2130,7 +2399,7 @@ index 89bfa9d..f3275d1 100644
      // Wall-clock dt — fixed 1/30 ran the motion at framerate-dependent speed
      // (ClubMarian hits ~24 fps, so a 1/30 advance ran motions at ~80%).
      // Using actual elapsed time keeps motion duration tied to real seconds
-@@ -832,7 +831,8 @@ pub async fn tick_w3d_animations() {
+@@ -832,7 +864,8 @@ pub async fn tick_w3d_animations() {
  /// (from the model node that references the resource) into the sim, then step it.
  pub async fn tick_w3d_particles() {
      use crate::player::cast_member::CastMemberType;
@@ -2140,7 +2409,7 @@ index 89bfa9d..f3275d1 100644
      static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
      let now_ms = crate::player::testing_shared::now_ms() as u64;
      let last = LAST_TICK_MS.swap(now_ms, Ordering::Relaxed);
-@@ -1641,9 +1641,7 @@ pub async fn player_dispatch_event_beginsprite(
+@@ -1641,9 +1674,7 @@ pub async fn player_dispatch_event_beginsprite(
                  });
                  return Ok(vec![]);
              }
@@ -2151,7 +2420,7 @@ index 89bfa9d..f3275d1 100644
              reserve_player_mut(|player| {
                  player.on_script_error(&err);
              });
-@@ -1731,9 +1729,7 @@ pub async fn dispatch_event_endsprite_for_score(score_ref: ScoreRef, sprite_nums
+@@ -1731,9 +1762,7 @@ pub async fn dispatch_event_endsprite_for_score(score_ref: ScoreRef, sprite_nums
                  if err.code == ScriptErrorCode::Abort {
                      break;
                  }
@@ -2162,7 +2431,61 @@ index 89bfa9d..f3275d1 100644
                  reserve_player_mut(|player| {
                      player.on_script_error(&err);
                  });
-@@ -1988,13 +1984,11 @@ pub async fn dispatch_event_to_all_behaviors(
+@@ -1931,22 +1960,39 @@ pub async fn dispatch_event_to_all_behaviors(
+                 });
+                 return;
+             }
+-            let (script_name, instance_id, scope_count) = reserve_player_ref(|player| {
+-                let script_instance = player.allocator.get_script_instance(&behavior);
+-                let name = player.movie.cast_manager
+-                    .get_script_by_ref(&script_instance.script)
++            // A behavior without this handler (most sprites have no
++            // prepareFrame/enterFrame) gets nothing from the dispatch below,
++            // which looks the handler up the same way and returns unhandled.
++            // Skip it here: the per-behavior setup cost adds up on slow CPUs
++            // (dozens of sprites, three events a frame).
++            let has_handler = reserve_player_ref(|player| {
++                !matches!(
++                    ScriptInstanceUtils::get_script_instance_handler(handler_name, &behavior, player),
++                    Ok(None)
++                )
++            });
++            if !has_handler {
++                continue;
++            }
++            let script_name = reserve_player_ref(|player| {
++                player.allocator.get_script_instance_opt(&behavior)
++                    .and_then(|i| player.movie.cast_manager.get_script_by_ref(&i.script))
+                     .map(|s| s.name.clone())
+-                    .unwrap_or_else(|| "unknown".to_string());
+-                (name, script_instance.instance_id, player.scope_count)
++                    .unwrap_or_else(|| "unknown".to_string())
+             });
+-            debug!(
+-                "Invoking '{}' on sprite {} behavior '{}' (instance #{}) scope_count {}",
+-                handler_name,
+-                sprite_number,
+-                ascii_safe(&script_name.to_string()),
+-                instance_id,
+-                scope_count
+-            );
++            if log::log_enabled!(log::Level::Debug) {
++                let (instance_id, scope_count) = reserve_player_ref(|player| {
++                    (player.allocator.get_script_instance(&behavior).instance_id, player.scope_count)
++                });
++                debug!(
++                    "Invoking '{}' on sprite {} behavior '{}' (instance #{}) scope_count {}",
++                    handler_name,
++                    sprite_number,
++                    ascii_safe(&script_name.to_string()),
++                    instance_id,
++                    scope_count
++                );
++            }
+             let receivers = vec![behavior.clone()];
+ 
+             if let Err(err) = player_invoke_event_to_instances(handler_name, args, &receivers).await {
+@@ -1988,13 +2034,11 @@ pub async fn dispatch_event_to_all_behaviors(
                      });
                      return;
                  }
@@ -2179,10 +2502,17 @@ index 89bfa9d..f3275d1 100644
                      player.on_script_error(&err);
                  });
 diff --git a/vm-rust/src/player/font/mod.rs b/vm-rust/src/player/font/mod.rs
-index 081e092..cb8e7b2 100644
+index 081e092..5521a10 100644
 --- a/vm-rust/src/player/font/mod.rs
 +++ b/vm-rust/src/player/font/mod.rs
-@@ -539,13 +539,11 @@ impl FontManager {
+@@ -1,3 +1,6 @@
++#[cfg(not(target_arch = "wasm32"))]
++pub mod ttf_native;
++
+ use fxhash::FxHashMap;
+ use log::{warn, debug};
+ use std::cell::Cell;
+@@ -539,13 +542,11 @@ impl FontManager {
          // 2. Extract font metrics from FontInfo
          // 3. Create or reference a BitmapFont
  
@@ -2198,7 +2528,7 @@ index 081e092..cb8e7b2 100644
  
          None
      }
-@@ -585,20 +583,16 @@ impl FontManager {
+@@ -585,20 +586,16 @@ impl FontManager {
                      let style_matches = style.is_none() || style == Some(font_data.font_info.style);
  
                      if name_matches && size_matches && style_matches {
@@ -2223,7 +2553,7 @@ index 081e092..cb8e7b2 100644
  
                              let font = BitmapFont {
                                  bitmap_ref,
-@@ -621,13 +615,11 @@ impl FontManager {
+@@ -621,13 +618,11 @@ impl FontManager {
                              let rc_font = Rc::new(font);
  
                              // Cache under ALL name variations
@@ -2239,7 +2569,7 @@ index 081e092..cb8e7b2 100644
  
                              self.font_cache
                                  .insert(cache_key.clone(), Rc::clone(&rc_font));
-@@ -852,6 +844,87 @@ impl FontManager {
+@@ -852,6 +847,87 @@ impl FontManager {
      }
  }
  
@@ -2327,7 +2657,7 @@ index 081e092..cb8e7b2 100644
  pub async fn player_load_system_font(path: &str) {
      let window = web_sys::window().unwrap();
      let result = JsFuture::from(window.fetch_with_str(path)).await;
-@@ -974,49 +1047,7 @@ pub async fn player_load_system_font(path: &str) {
+@@ -974,49 +1050,7 @@ pub async fn player_load_system_font(path: &str) {
                  version: 0,
              };
  
@@ -2378,6 +2708,203 @@ index 081e092..cb8e7b2 100644
  
              debug!("Loaded system font image data: {:?}", image_data);
          }
+diff --git a/vm-rust/src/player/font/ttf_native.rs b/vm-rust/src/player/font/ttf_native.rs
+new file mode 100644
+index 0000000..7110899
+--- /dev/null
++++ b/vm-rust/src/player/font/ttf_native.rs
+@@ -0,0 +1,191 @@
++//! Native builds: text in system fonts (Times, Arial, …) drawn from TrueType
++//! files instead of the browser's Canvas2D.
++//!
++//! When a movie names a font it doesn't embed, the font lookup used to fall
++//! back to the 5×7 system bitmap font whatever the requested size (Mulle
++//! Meck's fields are Times 24, so its text came out a quarter of the size and
++//! unreadable on the 3DS). [`font_for`] instead rasterizes the host's TrueType
++//! face at the requested size into a bitmap font with the same atlas layout
++//! DirPlayer's other bitmap fonts use (Windows-1252 slots from 32, black
++//! glyphs on white, per-character advances), so drawing, measuring, wrapping
++//! and hit-testing all work on it unchanged. Fonts are built on first use and
++//! kept; outlines are read from the TrueType data only while rasterizing.
++
++use std::rc::Rc;
++use std::sync::OnceLock;
++
++use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
++use log::{debug, warn};
++
++use crate::io::encoding::win1252_byte_to_char;
++use crate::player::bitmap::bitmap::{get_system_default_palette, Bitmap, PaletteRef};
++use crate::player::bitmap::manager::BitmapManager;
++
++use super::{BitmapFont, FontManager};
++
++/// Which installed face stands in for a font name.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum TtfFamily {
++    Serif,
++    Sans,
++}
++
++static SERIF: OnceLock<FontVec> = OnceLock::new();
++static SANS: OnceLock<FontVec> = OnceLock::new();
++
++thread_local! {
++    /// Built fonts by (lowercase name, size, style), kept across movie loads.
++    static BUILT: std::cell::RefCell<Vec<((String, u16, u8), Rc<BitmapFont>)>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// Register a TrueType face (once per family). Returns false if the bytes
++/// don't parse.
++pub fn install_ttf(family: TtfFamily, bytes: Vec<u8>) -> bool {
++    match FontVec::try_from_vec(bytes) {
++        Ok(font) => {
++            let slot = match family {
++                TtfFamily::Serif => &SERIF,
++                TtfFamily::Sans => &SANS,
++            };
++            let _ = slot.set(font);
++            true
++        }
++        Err(e) => {
++            warn!("TrueType font not loaded ({family:?}): {e}");
++            false
++        }
++    }
++}
++
++/// Serif names map to the serif face, everything else to the sans face;
++/// either falls back to the other when only one is installed.
++fn face_for(name: &str) -> Option<&'static FontVec> {
++    let n = name.to_ascii_lowercase();
++    let serif = ["times", "new york", "palatino", "georgia", "garamond", "book", "century", "serif"]
++        .iter()
++        .any(|k| n.contains(k));
++    let (first, second) = if serif { (&SERIF, &SANS) } else { (&SANS, &SERIF) };
++    first.get().or_else(|| second.get())
++}
++
++/// First Windows-1252 slot in the atlas, and how many follow.
++const FIRST: u8 = 32;
++const COUNT: usize = 256 - FIRST as usize;
++const COLUMNS: usize = 16;
++/// Coverage at or above which an antialiased pixel becomes ink. DirPlayer's
++/// text compositing only inks pure black pixels, so glyphs are 1-bit; a
++/// threshold a little under half keeps thin strokes after the 3DS halves the
++/// stage.
++const INK_THRESHOLD: f32 = 0.4;
++/// Palette indices of the system palette: 0 is white, 255 black.
++const WHITE: u8 = 0;
++const BLACK: u8 = 255;
++
++/// Rasterize `face` with an em of `size` px (Director's 72 dpi: 1 pt = 1 px)
++/// into a bitmap font atlas.
++fn build_font(face: &FontVec, name: &str, size: u16, style: u8, bitmaps: &mut BitmapManager) -> BitmapFont {
++    let em = size.max(1) as f32;
++    let upem = face.units_per_em().unwrap_or(2048.0);
++    let scale = PxScale::from(em * face.height_unscaled() / upem);
++    let scaled = face.as_scaled(scale);
++    let baseline = scaled.ascent().ceil();
++    let line_h = (scaled.ascent() - scaled.descent()).ceil().max(1.0) as i32;
++
++    struct Glyph {
++        advance: f32,
++        outline: Option<ab_glyph::OutlinedGlyph>,
++    }
++    let glyphs: Vec<Glyph> = (0..COUNT)
++        .map(|i| {
++            let id = face.glyph_id(win1252_byte_to_char(FIRST + i as u8));
++            Glyph {
++                advance: scaled.h_advance(id),
++                outline: face.outline_glyph(id.with_scale_and_position(scale, ab_glyph::point(0.0, baseline))),
++            }
++        })
++        .collect();
++
++    // One cell fits every glyph's advance and ink box (ink left of the pen,
++    // from italic overhangs, is clipped like DirPlayer's other bitmap fonts).
++    let mut right = 1i32;
++    let mut top = 0i32;
++    let mut bottom = line_h;
++    for g in &glyphs {
++        right = right.max(g.advance.round() as i32);
++        if let Some(o) = &g.outline {
++            let b = o.px_bounds();
++            right = right.max(b.max.x.ceil() as i32);
++            top = top.min(b.min.y.floor() as i32);
++            bottom = bottom.max(b.max.y.ceil() as i32);
++        }
++    }
++    let cell_w = right as usize;
++    let y_shift = -top;
++    let cell_h = (bottom + y_shift).max(1) as usize;
++    let rows = COUNT.div_ceil(COLUMNS);
++
++    let width = (cell_w * COLUMNS) as u16;
++    let height = (cell_h * rows) as u16;
++    let mut bitmap = Bitmap::new(width, height, 8, 8, 0, PaletteRef::BuiltIn(get_system_default_palette()));
++    bitmap.data.fill(WHITE);
++
++    let mut advances = Vec::with_capacity(COUNT);
++    for (i, g) in glyphs.iter().enumerate() {
++        advances.push(g.advance.round().max(0.0) as u16);
++        let Some(o) = &g.outline else { continue };
++        let b = o.px_bounds();
++        let (ox, oy) = (b.min.x as i32, b.min.y as i32 + y_shift);
++        let cx = (i % COLUMNS) * cell_w;
++        let cy = (i / COLUMNS) * cell_h;
++        o.draw(|gx, gy, c| {
++            let (x, y) = (ox + gx as i32, oy + gy as i32);
++            if c >= INK_THRESHOLD && x >= 0 && (x as usize) < cell_w && y >= 0 && (y as usize) < cell_h {
++                bitmap.data[(cy + y as usize) * width as usize + cx + x as usize] = BLACK;
++            }
++        });
++    }
++
++    let bitmap_ref = bitmaps.add_bitmap(bitmap);
++    debug!("TrueType font {name} {size}: cell {cell_w}x{cell_h}, atlas {width}x{height}");
++    BitmapFont {
++        bitmap_ref,
++        char_width: cell_w as u16,
++        char_height: cell_h as u16,
++        grid_columns: COLUMNS as u8,
++        grid_rows: rows as u8,
++        grid_cell_width: cell_w as u16,
++        grid_cell_height: cell_h as u16,
++        char_offset_x: 0,
++        char_offset_y: 0,
++        first_char_num: FIRST,
++        font_name: name.to_string(),
++        font_size: size,
++        font_style: style,
++        char_widths: Some(advances),
++        pfr_native_size: 0,
++    }
++}
++
++/// The TrueType rendering of `name` at `size`, built on first use. None when
++/// no face is installed. Also cached in `fonts` under the font lookup's exact
++/// key, so later lookups find it before falling back here.
++pub fn font_for(
++    fonts: &mut FontManager,
++    bitmaps: &mut BitmapManager,
++    name: &str,
++    size: u16,
++    style: u8,
++) -> Option<Rc<BitmapFont>> {
++    let face = face_for(name)?;
++    let size = if size > 0 { size } else { 12 };
++    let key = (name.to_ascii_lowercase(), size, style);
++    let built = BUILT.with(|b| b.borrow().iter().find(|(k, _)| *k == key).map(|(_, f)| Rc::clone(f)));
++    let font = built.unwrap_or_else(|| {
++        let font = Rc::new(build_font(face, name, size, style, bitmaps));
++        BUILT.with(|b| b.borrow_mut().push((key, Rc::clone(&font))));
++        font
++    });
++    fonts.font_cache.insert(format!("{}_{}_{}", name, size, style), Rc::clone(&font));
++    Some(font)
++}
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/font.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/font.rs
 index cddfbe9..b462fa2 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/font.rs
@@ -2533,6 +3060,19 @@ index c6a8e09..eb0dd59 100644
                          let count = crate::player::handlers::datum_handlers::string_chunk::StringChunkUtils::resolve_chunk_count(
                              &text,
                              chunk_type,
+diff --git a/vm-rust/src/player/handlers/datum_handlers/date.rs b/vm-rust/src/player/handlers/datum_handlers/date.rs
+index 9132146..694e1b2 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/date.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/date.rs
+@@ -11,7 +11,7 @@ pub struct DateObject {
+ impl DateObject {
+     pub fn new(id: u32) -> Self {
+         // Current time in milliseconds
+-        let now_ms = js_sys::Date::now() as i64;
++        let now_ms = crate::platform::now_ms() as i64;
+         DateObject {
+             id,
+             timestamp_ms: now_ms,
 diff --git a/vm-rust/src/player/handlers/datum_handlers/mod.rs b/vm-rust/src/player/handlers/datum_handlers/mod.rs
 index f0e7ac1..8ae89b4 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/mod.rs
@@ -3091,7 +3631,7 @@ index c5775e5..26896b4 100644
              // Wrap before this word. The wrap-point sits at the start
              // of THIS word in the original line.
 diff --git a/vm-rust/src/player/handlers/movie.rs b/vm-rust/src/player/handlers/movie.rs
-index d5be5fd..7b3be6d 100644
+index d5be5fd..b9ff230 100644
 --- a/vm-rust/src/player/handlers/movie.rs
 +++ b/vm-rust/src/player/handlers/movie.rs
 @@ -234,7 +234,7 @@ impl MovieHandlers {
@@ -3168,7 +3708,56 @@ index d5be5fd..7b3be6d 100644
              Ok(DatumRef::Void)
          })
      }
-@@ -1393,7 +1379,7 @@ impl MovieHandlers {
+@@ -1239,11 +1225,25 @@ impl MovieHandlers {
+         // path (the one in mod.rs::start_movie_sequence only fires on
+         // startup); without these the avatar froze on its first frame after
+         // I moved the renderer's dt advance onto runtime_state.
+-        crate::player::events::dispatch_w3d_timer_events().await;
+-        crate::player::events::tick_w3d_animations().await;
+-        crate::player::events::tick_w3d_particles().await;
+-        crate::player::events::tick_w3d_collisions().await;
+-        crate::player::events::dispatch_physx_collision_callbacks().await;
++        //
++        // Each of these walks every cast member; for a movie with no 3D or
++        // PhysX member (any Director 6 movie) one scan that stops at the first
++        // such member replaces all five. On an Old 3DS the five walks cost
++        // several milliseconds a frame.
++        let has_3d = reserve_player_ref(|player| {
++            player.movie.cast_manager.casts.iter().any(|cast| {
++                cast.members.values().any(|m| {
++                    matches!(m.member_type, crate::player::cast_member::CastMemberType::Shockwave3d(_) | crate::player::cast_member::CastMemberType::PhysXPhysics(_))
++                })
++            })
++        });
++        if has_3d {
++            crate::player::events::dispatch_w3d_timer_events().await;
++            crate::player::events::tick_w3d_animations().await;
++            crate::player::events::tick_w3d_particles().await;
++            crate::player::events::tick_w3d_collisions().await;
++            crate::player::events::dispatch_physx_collision_callbacks().await;
++        }
+ 
+         reserve_player_mut(|player| {
+             player.in_prepare_frame = false;
+@@ -1340,7 +1340,7 @@ impl MovieHandlers {
+             if !in_busy_wait {
+                 return false;
+             }
+-            let now = js_sys::Date::now();
++            let now = crate::platform::now_ms();
+             let tempo = player.current_frame_tempo.max(1);
+             let interval = 1000.0 / tempo as f64;
+             if now - player.last_kb_loop_frame_ms >= interval {
+@@ -1384,7 +1384,7 @@ impl MovieHandlers {
+         const YIELD_INTERVAL_MS: f64 = 8.0;
+         let yield_now = should_yield
+             && reserve_player_mut(|player| {
+-                let now = js_sys::Date::now();
++                let now = crate::platform::now_ms();
+                 if now - player.last_update_stage_yield_ms >= YIELD_INTERVAL_MS {
+                     player.last_update_stage_yield_ms = now;
+                     true
+@@ -1393,14 +1393,14 @@ impl MovieHandlers {
                  }
              });
          if yield_now {
@@ -3177,7 +3766,15 @@ index d5be5fd..7b3be6d 100644
          }
  
          Ok(DatumRef::Void)
-@@ -1424,7 +1410,7 @@ impl MovieHandlers {
+     }
+ 
+     pub async fn nothing_async(_: &Vec<DatumRef>) -> Result<DatumRef, ScriptError> {
+-        let now = js_sys::Date::now();
++        let now = crate::platform::now_ms();
+         let should_yield = reserve_player_mut(|player| {
+             // Only count calls inside frame scripts (busy-wait like waitABit).
+             // Reset counter when not in a frame script to prevent accumulation
+@@ -1424,7 +1424,7 @@ impl MovieHandlers {
  
              crate::rendering::draw_frame_immediate();
  
@@ -3251,6 +3848,40 @@ index fb986d6..9ded25d 100644
  
  use crate::director::lingo::opcode::OpCode;
  
+diff --git a/vm-rust/src/player/keyboard_events.rs b/vm-rust/src/player/keyboard_events.rs
+index cce1bce..2a2869b 100644
+--- a/vm-rust/src/player/keyboard_events.rs
++++ b/vm-rust/src/player/keyboard_events.rs
+@@ -774,3 +774,29 @@ async fn player_key_up_inner(key: String, code: u16) -> Result<DatumRef, ScriptE
+     player_dispatch_movie_callback(BuiltInSymbol::KeyUp).await?;
+     Ok(DatumRef::Void)
+ }
++
++/// The text of the topmost editable Field or Text sprite at stage point
++/// (x, y), if any. A sprite is editable when its member is, or when
++/// `the editableText of sprite` is set. For hosts without a physical keyboard
++/// (the 3DS) that offer an on-screen one when such a field is tapped.
++pub fn editable_text_at(player: &DirPlayer, x: i32, y: i32) -> Option<String> {
++    use crate::player::score::concrete_sprite_hit_test;
++    for channel in player.movie.score.get_sorted_channels(player.movie.current_frame).iter().rev() {
++        let sprite = &channel.sprite;
++        if !sprite.visible || !concrete_sprite_hit_test(player, sprite, x, y) {
++            continue;
++        }
++        let Some(member) = sprite.member.as_ref().and_then(|r| player.movie.cast_manager.find_member_by_ref(r)) else {
++            continue;
++        };
++        let (editable, text) = match &member.member_type {
++            CastMemberType::Field(f) => (f.editable, f.text.clone()),
++            CastMemberType::Text(t) => (t.info.as_ref().map_or(false, |i| i.editable), t.text.clone()),
++            _ => continue,
++        };
++        if editable || sprite.editable {
++            return Some(text);
++        }
++    }
++    None
++}
 diff --git a/vm-rust/src/player/mem_report.rs b/vm-rust/src/player/mem_report.rs
 new file mode 100644
 index 0000000..b9ddbe0
@@ -3329,7 +3960,7 @@ index 0000000..b9ddbe0
 +    out
 +}
 diff --git a/vm-rust/src/player/mod.rs b/vm-rust/src/player/mod.rs
-index a70aa72..b1cad67 100644
+index a70aa72..e9dbe50 100644
 --- a/vm-rust/src/player/mod.rs
 +++ b/vm-rust/src/player/mod.rs
 @@ -24,6 +24,9 @@ pub mod datum_ref;
@@ -3424,7 +4055,32 @@ index a70aa72..b1cad67 100644
          let id = unsafe {
              NESTED_PLAYERS.push(Some(DirPlayer::new(tx)));
              NESTED_PLAYER_KEYS.push(Some(member_ref.clone()));
-@@ -2862,7 +2886,7 @@ impl DirPlayer {
+@@ -2144,6 +2168,24 @@ impl DirPlayer {
+             .insert(sprite_id, (generation, initial_ids));
+     }
+ 
++    /// A behavior was attached to a stage sprite's Vec (span entry). If a
++    /// script already read `the scriptInstanceList` of that channel, the
++    /// cached list is what the getter and event dispatch use, so append the
++    /// instance there too: otherwise a list cached while the channel was
++    /// empty stays empty, and a behavior that receives events reads
++    /// `getAt(the scriptInstanceList of sprite the spriteNum of me, 1)` as
++    /// "Index 1 out of bounds" (Mulle Meck's car parts, MouseCheck).
++    pub fn note_sprite_behavior_attached(&mut self, sprite_id: i16, instance: &ScriptInstanceRef) {
++        let Some(list_ref) = self.script_instance_list_cache.get(&sprite_id).cloned() else {
++            return;
++        };
++        let item = self.alloc_datum(Datum::ScriptInstanceRef(instance.clone()));
++        if let Datum::List(_, items, _) = self.get_datum_mut(&list_ref) {
++            items.push_back(item);
++        }
++        self.note_script_instance_list_mutation(&list_ref);
++    }
++
+     pub fn remove_script_instance_list_cache(&mut self, sprite_id: i16) {
+         if let Some(cached_ref) = self.script_instance_list_cache.remove(&sprite_id) {
+             self.script_instance_list_cache_owner.remove(&cached_ref.unwrap());
+@@ -2862,7 +2904,7 @@ impl DirPlayer {
          match builtin_prop {
              BuiltInSymbol::DatumStats => {
                  let stats = self.allocator.datum_type_stats();
@@ -3433,7 +4089,7 @@ index a70aa72..b1cad67 100644
                  Ok(self.alloc_datum(Datum::String(stats)))
              },
              BuiltInSymbol::DatumSnapshot => {
-@@ -2872,7 +2896,7 @@ impl DirPlayer {
+@@ -2872,7 +2914,7 @@ impl DirPlayer {
              },
              BuiltInSymbol::DatumLeakScan => {
                  let stats = self.datum_leak_scan();
@@ -3442,7 +4098,7 @@ index a70aa72..b1cad67 100644
                  Ok(self.alloc_datum(Datum::String(stats)))
              },
              BuiltInSymbol::SystemDate => {
-@@ -3828,7 +3852,7 @@ impl DirPlayer {
+@@ -3828,7 +3870,7 @@ impl DirPlayer {
              stack_trace.push_str(&self.format_scope_stack(5, 25));
              stack_trace.push_str("\nThis usually indicates a bug in the Director movie's scripts (e.g., a handler calling itself infinitely).\n");
              stack_trace.push_str("Note: If this is happening during frame events, it may be a re-entrant call issue.\n");
@@ -3451,7 +4107,7 @@ index a70aa72..b1cad67 100644
              panic!("Stack overflow - infinite recursion in Lingo scripts");
          }
          let scope_ref = self.scope_count;
-@@ -4495,7 +4519,7 @@ where
+@@ -4495,7 +4537,7 @@ where
  {
      // `use ... as raw` (no trailing `(`) so the bulk `crate::player::spawn_player_local(`
      // → `spawn_player_local(` rewrite doesn't turn this into infinite recursion.
@@ -3460,16 +4116,36 @@ index a70aa72..b1cad67 100644
      let id = unsafe { ACTIVE_PLAYER_ID };
      raw(WithActivePlayer { id, inner: fut });
  }
-@@ -5455,7 +5479,7 @@ async fn run_movie_init_sequence() {
+@@ -5351,7 +5393,7 @@ async fn stop_movie_sequence() {
+ 
+     player_wait_available().await;
+ 
+-    if let Err(err) = player_invoke_global_event(Symbol::builtin(BuiltInSymbol::StopMovie), &vec![]).await {
++    if let Err(err) = crate::player::events::player_invoke_movie_event(Symbol::builtin(BuiltInSymbol::StopMovie), &vec![]).await {
+         if err.code != ScriptErrorCode::Abort {
+             reserve_player_mut(|player| player.on_script_error(&err));
+         }
+@@ -5454,8 +5496,8 @@ async fn run_movie_init_sequence() {
+     debug!(">>> Dispatching prepareMovie");
      dispatch_system_event_to_timeouts(BuiltInSymbol::PrepareMovie, &vec![]).await;
  
-     if let Err(err) = player_invoke_global_event(Symbol::builtin(BuiltInSymbol::PrepareMovie), &vec![]).await {
+-    if let Err(err) = player_invoke_global_event(Symbol::builtin(BuiltInSymbol::PrepareMovie), &vec![]).await {
 -        web_sys::console::error_1(&format!("prepareMovie FAILED: {}", err.message).into());
++    if let Err(err) = crate::player::events::player_invoke_movie_event(Symbol::builtin(BuiltInSymbol::PrepareMovie), &vec![]).await {
 +        crate::console_error!("{}", format!("prepareMovie FAILED: {}", err.message));
          if err.code != ScriptErrorCode::Abort {
              reserve_player_mut(|player| player.on_script_error(&err));
          }
-@@ -5772,25 +5796,23 @@ async fn transition_to_net_movie(task_id: u32, target: MovieFrameTarget) {
+@@ -5693,7 +5735,7 @@ async fn run_movie_init_sequence() {
+     // startMovie
+     dispatch_system_event_to_timeouts(BuiltInSymbol::StartMovie, &vec![]).await;
+ 
+-    if let Err(err) = player_invoke_global_event(Symbol::builtin(BuiltInSymbol::StartMovie), &vec![]).await {
++    if let Err(err) = crate::player::events::player_invoke_movie_event(Symbol::builtin(BuiltInSymbol::StartMovie), &vec![]).await {
+         if err.code != ScriptErrorCode::Abort {
+             reserve_player_mut(|player| player.on_script_error(&err));
+         }
+@@ -5772,25 +5814,23 @@ async fn transition_to_net_movie(task_id: u32, target: MovieFrameTarget) {
  pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eager: bool) -> bool {
      // 1. Parse the fetched movie data
      let dir_file = reserve_player_mut(|player| {
@@ -3509,7 +4185,7 @@ index a70aa72..b1cad67 100644
          None => {
              log::warn!("gotoNetMovie: failed to parse movie data for task {}", task_id);
              reserve_player_mut(|player| { player.pending_goto_net_movie = None; });
-@@ -5834,7 +5856,16 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
+@@ -5834,7 +5874,16 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
              // alone, and keep the old cast libraries alive: the suspended
              // frames' BytecodeHandlerContexts hold raw pointers into them
              // (Rc<Script> contents, HandlerDefs, cast `name_symbols`).
@@ -3527,7 +4203,7 @@ index a70aa72..b1cad67 100644
              player.retired_cast_libs.push(old_casts);
          } else {
              for scope in player.scopes.iter_mut() {
-@@ -5905,7 +5936,15 @@ async fn restart_current_movie() {
+@@ -5905,7 +5954,15 @@ async fn restart_current_movie() {
          }
      };
  
@@ -3544,7 +4220,7 @@ index a70aa72..b1cad67 100644
          Ok(f) => f,
          Err(e) => {
              log::warn!("restart: failed to re-parse movie bytes: {}", e);
-@@ -6029,6 +6068,91 @@ pub async fn fire_pending_timeouts() {
+@@ -6029,6 +6086,91 @@ pub async fn fire_pending_timeouts() {
      }
  }
  
@@ -3636,7 +4312,7 @@ index a70aa72..b1cad67 100644
  pub async fn run_single_frame() -> (bool, bool) {
      let (mut is_playing, mut is_script_paused) = reserve_player_ref(|player| {
          (player.is_playing, player.is_script_paused)
-@@ -7022,63 +7146,7 @@ pub async fn run_frame_loop() {
+@@ -7022,63 +7164,7 @@ pub async fn run_frame_loop() {
              return;
          }
  
@@ -3701,7 +4377,7 @@ index a70aa72..b1cad67 100644
  
          // Also check after frame execution: if scripts tried to access a Flash
          // instance that doesn't exist yet, wait for Ruffle to finish loading.
-@@ -7094,13 +7162,7 @@ pub async fn run_frame_loop() {
+@@ -7094,13 +7180,7 @@ pub async fn run_frame_loop() {
              debug!("[Flash] Ruffle instance ready, resuming frame loop.");
          }
  
@@ -3716,7 +4392,7 @@ index a70aa72..b1cad67 100644
  
          // Get the target frame delay based on the tempo for the current frame
          let target_delay_ms = reserve_player_ref(|player| {
-@@ -7295,8 +7357,14 @@ pub async fn player_trigger_error_pause(
+@@ -7295,8 +7375,14 @@ pub async fn player_trigger_error_pause(
      }
  }
  
@@ -4509,8 +5185,148 @@ index 25a8fae..70a3aeb 100644
          std::time::Duration::from_millis(3000),
          std::future::pending::<()>(),
      )
+diff --git a/vm-rust/src/player/profiling.rs b/vm-rust/src/player/profiling.rs
+index 2523a13..59db8ef 100644
+--- a/vm-rust/src/player/profiling.rs
++++ b/vm-rust/src/player/profiling.rs
+@@ -291,14 +291,99 @@ pub fn clear_recording() {
+ 
+ #[inline]
+ fn record_open(name: &str) {
++    if EXACT.with(|e| e.borrow().is_some()) {
++        return exact_open(name);
++    }
+     RECORDER.with(|r| r.borrow_mut().open(name));
+ }
+ 
+ #[inline]
+ fn record_close() {
++    if EXACT.with(|e| e.borrow().is_some()) {
++        return exact_close();
++    }
+     RECORDER.with(|r| r.borrow_mut().close());
+ }
+ 
++/// Exact timing (native diagnostics): every frame open/close is timed, giving
++/// self and total time per name. Costs a clock read per transition, so it is
++/// for measuring where time goes, not for long captures.
++#[derive(Default)]
++struct Exact {
++    names: Vec<String>,
++    index: HashMap<String, usize>,
++    own: Vec<f64>,
++    total: Vec<f64>,
++    calls: Vec<u64>,
++    /// (name index, start ms, time spent in children ms)
++    stack: Vec<(usize, f64, f64)>,
++}
++
++thread_local! {
++    static EXACT: RefCell<Option<Exact>> = const { RefCell::new(None) };
++}
++
++fn exact_open(name: &str) {
++    let t = now_ms();
++    EXACT.with(|e| {
++        let mut e = e.borrow_mut();
++        let e = e.as_mut().unwrap();
++        let i = match e.index.get(name) {
++            Some(&i) => i,
++            None => {
++                e.names.push(name.to_string());
++                e.own.push(0.0);
++                e.total.push(0.0);
++                e.calls.push(0);
++                e.index.insert(name.to_string(), e.names.len() - 1);
++                e.names.len() - 1
++            }
++        };
++        e.stack.push((i, t, 0.0));
++    });
++}
++
++fn exact_close() {
++    let t = now_ms();
++    EXACT.with(|e| {
++        let mut e = e.borrow_mut();
++        let e = e.as_mut().unwrap();
++        let Some((i, start, child)) = e.stack.pop() else { return };
++        let d = t - start;
++        e.own[i] += d - child;
++        if !e.stack.iter().any(|f| f.0 == i) {
++            e.total[i] += d;
++        }
++        e.calls[i] += 1;
++        if let Some(parent) = e.stack.last_mut() {
++            parent.2 += d;
++        }
++    });
++}
++
++/// Start exact timing (see [`Exact`]); replaces sampling until
++/// [`exact_report`].
++pub fn exact_start() {
++    EXACT.with(|e| *e.borrow_mut() = Some(Exact::default()));
++    RECORDING.store(true, Ordering::Relaxed);
++}
++
++/// Stop exact timing and report the `top` names by self and by total time.
++pub fn exact_report(top: usize) -> String {
++    RECORDING.store(false, Ordering::Relaxed);
++    let Some(e) = EXACT.with(|e| e.borrow_mut().take()) else { return String::new() };
++    let all: f64 = e.own.iter().sum();
++    let mut out = format!("timed {all:.1} ms inside frames\n");
++    for (label, v) in [("self", &e.own), ("total", &e.total)] {
++        let mut idx: Vec<usize> = (0..v.len()).collect();
++        idx.sort_by(|a, b| v[*b].partial_cmp(&v[*a]).unwrap());
++        for i in idx.into_iter().take(top) {
++            out += &format!("{label:5} {:8.2} ms {:5.1}% {:8} calls  {}\n", v[i], 100.0 * v[i] / all.max(1e-9), e.calls[i], e.names[i]);
++        }
++    }
++    out
++}
++
+ /// RAII guard: pushes `name` onto the live call stack on creation and pops it
+ /// when dropped. Because guards drop in reverse (LIFO) order, nesting them
+ /// mirrors the call stack — and the pop fires on every exit path, including
+@@ -500,3 +585,35 @@ mod speedscope_tests {
+         clear_recording();
+     }
+ }
++
++/// Plain-text summary of the recorded samples: the `top` frames by self time
++/// and by total time (ms, and share of all sampled time).
++pub fn summary(top: usize) -> String {
++    RECORDER.with(|r| {
++        let r = r.borrow();
++        let all: f64 = r.weights.iter().sum();
++        let mut own = vec![0f64; r.frames.len()];
++        let mut total = vec![0f64; r.frames.len()];
++        for (s, w) in r.samples.iter().zip(&r.weights) {
++            if let Some(&leaf) = s.last() {
++                own[leaf] += w;
++            }
++            let mut seen: Vec<usize> = Vec::with_capacity(s.len());
++            for &f in s {
++                if !seen.contains(&f) {
++                    seen.push(f);
++                    total[f] += w;
++                }
++            }
++        }
++        let mut out = format!("sampled {all:.1} ms, {} samples\n", r.samples.len());
++        for (label, v) in [("self", &own), ("total", &total)] {
++            let mut idx: Vec<usize> = (0..v.len()).collect();
++            idx.sort_by(|a, b| v[*b].partial_cmp(&v[*a]).unwrap());
++            for i in idx.into_iter().take(top) {
++                out += &format!("{label:5} {:8.1} ms {:5.1}%  {}\n", v[i], 100.0 * v[i] / all.max(1e-9), r.frames[i]);
++            }
++        }
++        out
++    })
++}
 diff --git a/vm-rust/src/player/score.rs b/vm-rust/src/player/score.rs
-index 970c8df..0660919 100644
+index 970c8df..4c4b23a 100644
 --- a/vm-rust/src/player/score.rs
 +++ b/vm-rust/src/player/score.rs
 @@ -404,9 +404,7 @@ impl Score {
@@ -4537,7 +5353,47 @@ index 970c8df..0660919 100644
                      }
                  }
  
-@@ -2502,7 +2500,7 @@ impl Score {
+@@ -1959,6 +1957,9 @@ impl Score {
+ 
+                         // Add the behavior to the sprite's script_instance_list
+                         sprite.script_instance_list.push(actual_instance_ref.clone());
++                        if matches!(score_ref_clone, ScoreRef::Stage) {
++                            player.note_sprite_behavior_attached(sprite_num, &actual_instance_ref);
++                        }
+                         Ok::<(), ScriptError>(())
+                     })
+                     .expect("Failed to attach behavior to sprite");
+@@ -2144,6 +2145,9 @@ impl Score {
+                                 }
+                             };
+                             sprite.script_instance_list.push(actual_instance_ref.clone());
++                            if matches!(score_ref_clone, ScoreRef::Stage) {
++                                player.note_sprite_behavior_attached(sprite_num, &actual_instance_ref);
++                            }
+                             Ok::<(), ScriptError>(())
+                         })
+                         .expect("Failed to attach spriteDetail behavior to sprite");
+@@ -2227,6 +2231,9 @@ impl Score {
+                             };
+ 
+                             sprite.script_instance_list.push(actual_instance_ref.clone());
++                            if matches!(score_ref_clone, ScoreRef::Stage) {
++                                player.note_sprite_behavior_attached(sprite_num, &actual_instance_ref);
++                            }
+                             Ok::<(), ScriptError>(())
+                         })
+                         .expect("Failed to attach D5 sprite script to sprite");
+@@ -2413,6 +2420,9 @@ impl Score {
+                                 }
+                             };
+                             sprite.script_instance_list.push(actual_instance_ref.clone());
++                            if matches!(score_ref_clone, ScoreRef::Stage) {
++                                player.note_sprite_behavior_attached(channel_num as i16, &actual_instance_ref);
++                            }
+                             Ok::<(), ScriptError>(())
+                         })
+                         .expect("Failed to attach delta-data behavior to sprite");
+@@ -2502,7 +2512,7 @@ impl Score {
                      match player.get_datum(&datum_ref) {
                          Datum::ScriptInstanceRef(inst) => inst.clone(),
                          _ => {
@@ -4546,7 +5402,7 @@ index 970c8df..0660919 100644
                              panic!("Expected ScriptInstanceRef");
                          }
                      }
-@@ -2830,10 +2828,10 @@ impl Score {
+@@ -2830,10 +2840,10 @@ impl Score {
                  }
  
                  _ => {
@@ -4709,7 +5565,7 @@ index cfef474..f681258 100644
  }
  
 diff --git a/vm-rust/src/rendering.rs b/vm-rust/src/rendering.rs
-index 7b879c9..f6496b4 100644
+index 7b879c9..763c576 100644
 --- a/vm-rust/src/rendering.rs
 +++ b/vm-rust/src/rendering.rs
 @@ -5,7 +5,7 @@ use std::{
@@ -4721,7 +5577,56 @@ index 7b879c9..f6496b4 100644
  use chrono::Local;
  use itertools::Itertools;
  use log::{debug, warn};
-@@ -1315,9 +1315,20 @@ fn render_filmloop_from_channel_data(
+@@ -343,16 +343,18 @@ pub struct PlayerCanvasRenderer {
+ 
+ pub(crate) fn get_or_load_font(
+     font_manager: &mut FontManager,
++    bitmap_manager: &mut crate::player::bitmap::manager::BitmapManager,
+     cast_manager: &CastManager,
+     font_name: &str,
+     font_size: Option<u16>,
+     font_style: Option<u8>,
+ ) -> Option<Rc<BitmapFont>> {
+-    return get_or_load_font_with_id(font_manager, cast_manager, font_name, font_size, font_style, None);
++    return get_or_load_font_with_id(font_manager, bitmap_manager, cast_manager, font_name, font_size, font_style, None);
+ }
+ 
+ pub(crate) fn get_or_load_font_with_id(
+     font_manager: &mut FontManager,
++    #[allow(unused_variables)] bitmap_manager: &mut crate::player::bitmap::manager::BitmapManager,
+     cast_manager: &CastManager,
+     font_name: &str,
+     font_size: Option<u16>,
+@@ -429,6 +431,20 @@ pub(crate) fn get_or_load_font_with_id(
+         }
+     }
+ 
++    // Native builds: a font the movie names but doesn't embed (Mulle Meck's
++    // fields are Times 24) is drawn from TrueType at its size rather than as
++    // the 5×7 system font.
++    #[cfg(not(target_arch = "wasm32"))]
++    if let Some(font) = crate::player::font::ttf_native::font_for(
++        font_manager,
++        bitmap_manager,
++        font_name,
++        font_size.unwrap_or(12),
++        font_style.unwrap_or(0),
++    ) {
++        return Some(font);
++    }
++
+     // Font not found by any method, attempt fallback to system font
+     let system_font = font_manager.get_system_font();
+ 
+@@ -758,6 +774,7 @@ pub fn render_score_to_bitmap(
+     debug_sprite_num: Option<i16>,
+     dest_rect: IntRect,
+ ) {
++    let _palettes = crate::player::bitmap::bitmap::PaletteTableScope::new();
+     render_score_to_bitmap_with_offset(player, score_source, bitmap, debug_sprite_num, dest_rect, (0, 0), None);
+ }
+ 
+@@ -1315,9 +1332,20 @@ fn render_filmloop_from_channel_data(
                      None
                  };
  
@@ -4743,7 +5648,7 @@ index 7b879c9..f6496b4 100644
                  if sprite_bitmap.is_none() {
                      debug!(
                          "    Bitmap image_ref {} not found in bitmap_manager",
-@@ -1393,9 +1404,6 @@ fn render_filmloop_from_channel_data(
+@@ -1393,9 +1421,6 @@ fn render_filmloop_from_channel_data(
                      || (is_32bit_no_alpha && ink == 8);
  
                  let mask = if should_use_matte {
@@ -4753,15 +5658,49 @@ index 7b879c9..f6496b4 100644
                      src_bitmap.matte.as_ref()
                  } else {
                      None
-@@ -1973,7 +1981,6 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -1516,6 +1541,7 @@ fn render_filmloop_from_channel_data(
+             CastMemberType::Field(field_member) => {
+                 let font_opt = get_or_load_font_with_id(
+                     &mut player.font_manager,
++                    &mut player.bitmap_manager,
+                     &player.movie.cast_manager,
+                     &field_member.font,
+                     Some(field_member.font_size),
+@@ -1577,6 +1603,7 @@ fn render_filmloop_from_channel_data(
+ 
+                 let mut font_opt = get_or_load_font(
+                     &mut player.font_manager,
++                    &mut player.bitmap_manager,
+                     &player.movie.cast_manager,
+                     &font_name,
+                     Some(font_size),
+@@ -1585,6 +1612,7 @@ fn render_filmloop_from_channel_data(
+                 if font_opt.is_none() && font_style.is_some() {
+                     font_opt = get_or_load_font(
+                         &mut player.font_manager,
++                        &mut player.bitmap_manager,
+                         &player.movie.cast_manager,
+                         &font_name,
+                         Some(font_size),
+@@ -1594,6 +1622,7 @@ fn render_filmloop_from_channel_data(
+                 if font_opt.is_none() {
+                     font_opt = get_or_load_font(
+                         &mut player.font_manager,
++                        &mut player.bitmap_manager,
+                         &player.movie.cast_manager,
+                         &font_name,
+                         None,
+@@ -1973,7 +2002,8 @@ pub fn render_score_to_bitmap_with_offset(
              continue;
          }
          let member = member.unwrap();
 -
++        #[cfg(not(target_arch = "wasm32"))]
++        let _timer = render_profile::SpriteTimer::start(channel_num, &member_ref, member.member_type.member_type_id());
          // Debug: log each channel being rendered on stage
          if matches!(score_source, ScoreRef::Stage) {
              debug!(
-@@ -2027,17 +2034,16 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2027,17 +2057,16 @@ pub fn render_score_to_bitmap_with_offset(
                      None
                  };
  
@@ -4783,6 +5722,108 @@ index 7b879c9..f6496b4 100644
                      Some(src_bitmap.matte.as_ref().unwrap())
                  } else {
                      None
+@@ -2257,6 +2286,7 @@ pub fn render_score_to_bitmap_with_offset(
+ 
+                 let font_opt = get_or_load_font_with_id(
+                     &mut player.font_manager,
++                    &mut player.bitmap_manager,
+                     &player.movie.cast_manager,
+                     &field_member.font,
+                     Some(field_member.font_size),
+@@ -2457,6 +2487,7 @@ pub fn render_score_to_bitmap_with_offset(
+ 
+                 let font_opt = get_or_load_font_with_id(
+                     &mut player.font_manager,
++                    &mut player.bitmap_manager,
+                     &player.movie.cast_manager,
+                     &field.font,
+                     Some(field.font_size),
+@@ -2730,6 +2761,7 @@ pub fn render_score_to_bitmap_with_offset(
+                 // Try to load font with specified style first
+                 let mut font_opt = get_or_load_font(
+                     &mut player.font_manager,
++                    &mut player.bitmap_manager,
+                     &player.movie.cast_manager,
+                     &font_name,
+                     Some(font_size),
+@@ -2743,6 +2775,7 @@ pub fn render_score_to_bitmap_with_offset(
+                     );
+                     font_opt = get_or_load_font(
+                         &mut player.font_manager,
++                        &mut player.bitmap_manager,
+                         &player.movie.cast_manager,
+                         &font_name,
+                         Some(font_size),
+@@ -2757,6 +2790,7 @@ pub fn render_score_to_bitmap_with_offset(
+                     );
+                     font_opt = get_or_load_font(
+                         &mut player.font_manager,
++                        &mut player.bitmap_manager,
+                         &player.movie.cast_manager,
+                         &font_name,
+                         None,
+@@ -4235,3 +4269,61 @@ pub fn has_swf_signature(data: &[u8]) -> bool {
+     let sig = &data[0..3];
+     sig == b"FWS" || sig == b"CWS" || sig == b"ZWS"
+ }
++
++/// Native builds: per-sprite render times, for finding what makes a frame
++/// slow on a slow CPU. Off unless [`render_profile::enable`] is called.
++#[cfg(not(target_arch = "wasm32"))]
++pub mod render_profile {
++    use std::cell::RefCell;
++    use std::time::Instant;
++
++    use crate::player::cast_lib::CastMemberRef;
++
++    /// (channel, cast lib, member, member type) → (total ns, draws).
++    type Table = Vec<((i16, i32, i32, String), (u64, u32))>;
++
++    thread_local! {
++        static TABLE: RefCell<Option<Table>> = const { RefCell::new(None) };
++    }
++
++    pub fn enable() {
++        TABLE.with(|t| *t.borrow_mut() = Some(Vec::new()));
++    }
++
++    /// The table so far, slowest first, and clears it.
++    pub fn take() -> Table {
++        TABLE.with(|t| {
++            let mut t = t.borrow_mut();
++            let mut v = t.as_mut().map(std::mem::take).unwrap_or_default();
++            v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
++            v
++        })
++    }
++
++    pub struct SpriteTimer(Option<((i16, i32, i32, String), Instant)>);
++
++    impl SpriteTimer {
++        pub fn start(channel: i16, member: &CastMemberRef, kind: impl std::fmt::Debug) -> SpriteTimer {
++            let on = TABLE.with(|t| t.borrow().is_some());
++            SpriteTimer(on.then(|| ((channel, member.cast_lib, member.cast_member, format!("{kind:?}")), Instant::now())))
++        }
++    }
++
++    impl Drop for SpriteTimer {
++        fn drop(&mut self) {
++            let Some((key, t)) = self.0.take() else { return };
++            let ns = t.elapsed().as_nanos() as u64;
++            TABLE.with(|tab| {
++                if let Some(tab) = tab.borrow_mut().as_mut() {
++                    match tab.iter_mut().find(|(k, _)| *k == key) {
++                        Some((_, v)) => {
++                            v.0 += ns;
++                            v.1 += 1;
++                        }
++                        None => tab.push((key, (ns, 1))),
++                    }
++                }
++            });
++        }
++    }
++}
 diff --git a/vm-rust/src/rt.rs b/vm-rust/src/rt.rs
 new file mode 100644
 index 0000000..76a62a6
