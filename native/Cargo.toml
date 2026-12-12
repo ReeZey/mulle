@@ -1,0 +1,50 @@
+[package]
+name = "mulle-native"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Native (non-browser) front end for DirPlayer running Mulle Meck, sized for an Old 3DS"
+
+[dependencies]
+vm-rust = { path = "../third_party/dirplayer-rs/vm-rust", default-features = false }
+async-std = { version = "1.12.0", features = ["unstable"] }
+image = { version = "0.25.8", default-features = false, features = ["png"] }
+url = "2.4.1"
+log = "0.4.22"
+sdl2 = { version = "0.37", optional = true }
+
+[features]
+default = ["window"]
+window = ["dep:sdl2"]
+# Run on the 3DS build's single-threaded executor (vm-rust src/rt.rs).
+local-executor = ["vm-rust/local-executor"]
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Dependencies (std, image, async runtime, …) are not hot: optimise them for
+# size. DirPlayer itself (the renderer and the Lingo VM) stays at full speed.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.vm-rust]
+opt-level = 3
+
+# 6.8 MB instead of 9.3 MB, but stage compositing is ~25% slower.
+# `cargo build --profile small`
+[profile.small]
+inherits = "release"
+opt-level = "s"
+
+[profile.small.package.vm-rust]
+opt-level = "s"

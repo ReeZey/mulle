@@ -19,5 +19,10 @@
 # Upstream checkouts; our changes live in patches/.
 /third_party/
 
+/native/target/
+
 __pycache__/
 *.pyc
+
+/n3ds/target/
+/n3ds-target/

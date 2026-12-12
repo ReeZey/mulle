@@ -1,0 +1,795 @@
+//! Nintendo 3DS front end for DirPlayer playing Mulle Meck, aimed at the
+//! Old 3DS (64 MB for the application, ARM11 at 268 MHz).
+//!
+//! The game runs on the bottom (touch) screen: the 640×480 stage is drawn in
+//! software and box-averaged to 320×240, and a tap at screen pixel (x, y) is
+//! a click at stage (2x, 2y). The top screen shows status and timings.
+//!
+//! Controls: touch = mouse (double tap = double click), D-pad = arrow keys,
+//! A = Enter, B = Backspace,
+//! X = system keyboard (the text is typed into the game), R = toggle a 1:1
+//! view of the stage around the last tap (circle pad pans), START = quit.
+//!
+//! Files on the SD card (the player's own copy of the game):
+//!   /3ds/mulle/game/                the game folder, laid out as `game/` in
+//!                                   inventory/dirplayer-plan.md
+//!   /3ds/mulle/charmap-system.png   DirPlayer's system font
+//!   /3ds/mulle/LiberationSerif-Regular.ttf, LiberationSans-Regular.ttf
+//!                                   text in system fonts (native/assets/)
+//! Saves go to /3ds/mulle/game/Save/.
+#![feature(allocator_api)]
+
+#[path = "../../native/src/resolve.rs"]
+mod resolve;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ctru::applets::swkbd::{Button, SoftwareKeyboard};
+use ctru::linear::LinearAllocator;
+use ctru::prelude::*;
+use ctru::services::gfx::{Flush, Screen, Swap};
+use ctru::services::ndsp::wave::{Status, Wave};
+use ctru::services::ndsp::{AudioFormat, AudioMix, Channel, InterpolationType, Ndsp, OutputMode};
+use vm_rust::player::bitmap::bitmap::{get_system_default_palette, Bitmap, PaletteRef};
+use vm_rust::player::native_audio::AudioSink;
+use vm_rust::player::testing::TestPlayer;
+use vm_rust::player::testing_shared::TestHarness;
+use vm_rust::player::{fire_pending_timeouts, reserve_player_mut, run_single_frame};
+use vm_rust::rendering::render_stage_to_bitmap;
+use vm_rust::rt::task::block_on;
+
+const ROOT: &str = "/3ds/mulle";
+
+// ---- Memory split ----
+//
+// libctru splits the application's free memory between its normal heap (where
+// Rust allocates) and a "linear" heap for buffers the GPU and DSP read. Left
+// at 0 it gives the linear heap half, and caps the normal heap at 24 MB. This
+// app needs about 1 MB of linear memory (two screens' framebuffers and the
+// sound buffers), so keep 6 MB and give everything else to the heap.
+// libctru writes the final sizes back, so these must be mutable.
+#[unsafe(no_mangle)]
+static mut __ctru_linear_heap_size: u32 = 6 << 20;
+#[unsafe(no_mangle)]
+static mut __ctru_heap_size: u32 = 0;
+
+fn heap_split() -> (u32, u32) {
+    unsafe {
+        (
+            std::ptr::read_volatile(&raw const __ctru_heap_size),
+            std::ptr::read_volatile(&raw const __ctru_linear_heap_size),
+        )
+    }
+}
+
+// ---- Live heap counter (the 64 MB budget is the thing to watch) ----
+
+struct CountingAlloc;
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            log_oom(l.size());
+        } else {
+            let now = LIVE.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed) + l.size();
+            PEAK.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if q.is_null() {
+            log_oom(n);
+        } else {
+            LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+            let now = LIVE.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+            PEAK.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// A failed allocation aborts the app without a panic (so the panic hook never
+/// runs): record it first. Formats into the log's existing buffer, so it
+/// allocates nothing. A large request failing with the live heap well under
+/// the budget means fragmentation rather than a full heap.
+fn log_oom(size: usize) {
+    use std::io::Write;
+    if let Ok(mut f) = LOG_FILE.try_lock() {
+        if let Some(f) = f.as_mut() {
+            let live = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+            let peak = PEAK.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = writeln!(
+                f,
+                "[OOM] allocating {size} bytes failed (live heap {:.1} MiB, peak {:.1} MiB)",
+                mib(live),
+                mib(peak)
+            );
+            let _ = f.flush();
+        }
+    }
+}
+
+fn mib(b: usize) -> f64 {
+    b as f64 / 1048576.0
+}
+
+// ---- Logging: warnings and errors to the top-screen console ----
+
+/// Warnings and up go to sdmc:/3ds/mulle/log.txt (readable from a PC or
+/// from an emulator's SD folder); errors also go to the top screen.
+struct Logger;
+/// Buffered: each unbuffered line was its own SD write, and a burst of
+/// warnings (thousands while a movie loads) stalled the game for tens of
+/// seconds. Flushed on errors, on every status line, and on exit.
+static LOG_FILE: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        if r.level() <= log::Level::Error {
+            println!("[{}] {}", r.level(), r.args());
+        }
+        log_line(&format!("[{}] {}", r.level(), r.args()));
+        if r.level() <= log::Level::Error {
+            flush_log();
+        }
+    }
+    fn flush(&self) {
+        flush_log();
+    }
+}
+
+fn log_line(s: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = LOG_FILE.lock() {
+        if let Some(f) = f.as_mut() {
+            let _ = writeln!(f, "{s}");
+        }
+    }
+}
+fn flush_log() {
+    use std::io::Write;
+    if let Ok(mut f) = LOG_FILE.lock() {
+        if let Some(f) = f.as_mut() {
+            let _ = f.flush();
+        }
+    }
+}
+static LOGGER: Logger = Logger;
+
+// ---- Sound: DirPlayer's mixer → NDSP ----
+
+/// Frames per NDSP buffer (~31 ms at 32728 Hz) and how many rotate.
+const WAVE_FRAMES: usize = 1024;
+const WAVES: usize = 6;
+
+type WaveBuf = Box<[u8], LinearAllocator>;
+
+/// Feeds the software mixer's output to one NDSP channel through a ring of
+/// wave buffers in LINEAR memory.
+struct NdspSink {
+    channel: Channel<'static>,
+    // Boxed slice, never resized: NDSP holds pointers into queued waves.
+    waves: Box<[Wave<WaveBuf>]>,
+    next: usize,
+    staged: Vec<i16>,
+}
+
+impl NdspSink {
+    fn new() -> Option<NdspSink> {
+        let ndsp: &'static mut Ndsp = Box::leak(Box::new(Ndsp::new().ok()?));
+        ndsp.set_output_mode(OutputMode::Stereo);
+        let mut channel = ndsp.channel(0).ok()?;
+        channel.set_interpolation(InterpolationType::Linear);
+        channel.set_sample_rate(Self::RATE as f32);
+        channel.set_format(AudioFormat::PCM16Stereo);
+        channel.set_mix(&AudioMix::default());
+        let waves = (0..WAVES)
+            .map(|_| {
+                let buf: WaveBuf = Box::new_in([0u8; WAVE_FRAMES * 4], LinearAllocator);
+                Wave::new(buf, AudioFormat::PCM16Stereo, false)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Some(NdspSink { channel, waves, next: 0, staged: Vec::new() })
+    }
+
+    /// NDSP's native output rate; mixing at it avoids a resample.
+    const RATE: u32 = 32728;
+
+    fn busy(w: &Wave<WaveBuf>) -> bool {
+        matches!(w.status(), Status::Queued | Status::Playing)
+    }
+}
+
+impl AudioSink for NdspSink {
+    fn sample_rate(&self) -> u32 {
+        Self::RATE
+    }
+    fn queued_frames(&self) -> usize {
+        self.staged.len() / 2 + self.waves.iter().filter(|w| Self::busy(w)).count() * WAVE_FRAMES
+    }
+    fn queue(&mut self, frames: &[i16]) {
+        self.staged.extend_from_slice(frames);
+        while self.staged.len() >= WAVE_FRAMES * 2 {
+            let wave = &mut self.waves[self.next];
+            if Self::busy(wave) {
+                break;
+            }
+            if let Ok(buf) = wave.get_buffer_mut() {
+                for (i, s) in self.staged[..WAVE_FRAMES * 2].iter().enumerate() {
+                    buf[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+                }
+            }
+            let _ = self.channel.queue_wave(wave);
+            self.staged.drain(..WAVE_FRAMES * 2);
+            self.next = (self.next + 1) % WAVES;
+        }
+    }
+}
+
+// ---- Player driving (same sequence as the desktop front end) ----
+
+async fn boot(root: &Path) -> TestPlayer {
+    let files = resolve::GameFiles { root: root.to_path_buf() };
+    vm_rust::platform::set_file_resolver(Box::new(move |p| files.resolve(p)));
+    vm_rust::platform::set_storage_dir(root.join("Save"));
+
+    let mut player = TestPlayer::new();
+    // Text in system fonts (the game's fields are Times 24) from TrueType.
+    for (family, file) in [
+        (vm_rust::player::font::ttf_native::TtfFamily::Serif, "LiberationSerif-Regular.ttf"),
+        (vm_rust::player::font::ttf_native::TtfFamily::Sans, "LiberationSans-Regular.ttf"),
+    ] {
+        match std::fs::read(Path::new(ROOT).join(file)) {
+            Ok(bytes) => {
+                vm_rust::player::font::ttf_native::install_ttf(family, bytes);
+            }
+            Err(e) => log::warn!("{file} not loaded ({e}); text in system fonts stays tiny"),
+        }
+    }
+    let font = Path::new(ROOT).join("charmap-system.png");
+    let _ = vm_rust::player::commands::run_player_command(
+        vm_rust::player::commands::PlayerVMCommand::SetSystemFontPath(font.to_string_lossy().to_string()),
+    )
+    .await;
+    // `game/` is both the CD root and the install folder (see dirplayer-plan.md).
+    let fake = url::Url::from_file_path(root.join("LBSTART.DXR")).unwrap().to_string();
+    reserve_player_mut(|p| p.movie_path_override = Some(fake));
+    reserve_player_mut(|p| p.bitmap_manager.set_cache_budget(8 << 20));
+    let movie = resolve::GameFiles { root: root.to_path_buf() }
+        .resolve(&root.join("Movies").join("LBSTART.DXR"))
+        .expect("Movies/LBSTART.DXR not found");
+    player.load_movie(&movie.to_string_lossy()).await;
+    player
+}
+
+async fn run_tasks() {
+    for _ in 0..8 {
+        vm_rust::rt::task::yield_now().await;
+    }
+}
+
+async fn tick() {
+    run_tasks().await;
+    fire_pending_timeouts().await;
+    let (playing, _) = run_single_frame().await;
+    if playing {
+        vm_rust::player::run_frame_epilogue().await;
+        vm_rust::player::refresh_tempo_after_frame();
+    }
+    run_tasks().await;
+}
+
+/// Where the pointer rests while the stylus is up: off the stage, as if a
+/// mouse had left the window.
+const PARK: (i32, i32) = (-1000, -1000);
+
+/// On the road (movie `05`) the car steers toward the pointer, so it stays
+/// where the stylus left it.
+fn steers_by_pointer() -> bool {
+    vm_rust::player::reserve_player_ref(|p| p.movie.file_name.to_ascii_uppercase().starts_with("05."))
+}
+
+fn tempo_ms() -> u64 {
+    vm_rust::player::reserve_player_ref(|p| {
+        let tempo = p.current_frame_tempo;
+        if tempo > 0 { (1000 / tempo as u64).max(1) } else { 33 }
+    })
+}
+
+enum Input {
+    /// `quick`: within 500 ms of the previous press (a double tap).
+    MouseDown(i32, i32, bool),
+    MouseMove(i32, i32),
+    /// A move that gets a frame of its own before the press that follows,
+    /// so the game sees the pointer arrive with the button still up (see
+    /// where it is queued).
+    Hover(i32, i32),
+    MouseUp(i32, i32),
+    /// A key pressed and released from the system keyboard. Unlike a pad
+    /// press it doesn't end the batch, so typed text arrives in one frame.
+    Typed(String, u16),
+    KeyDown(String, u16),
+    KeyUp(String, u16),
+}
+
+async fn apply(player: &mut TestPlayer, ev: Input) {
+    match ev {
+        Input::MouseDown(x, y, _) => {
+            player.mouse_move(x, y).await;
+            player.mouse_down(x, y).await;
+        }
+        Input::MouseMove(x, y) | Input::Hover(x, y) => player.mouse_move(x, y).await,
+        Input::MouseUp(x, y) => player.mouse_up(x, y).await,
+        Input::Typed(k, c) => {
+            player.key_down(&k, c).await;
+            player.key_up(&k, c).await;
+        }
+        Input::KeyDown(k, c) => player.key_down(&k, c).await,
+        Input::KeyUp(k, c) => player.key_up(&k, c).await,
+    }
+}
+
+/// Replace a field's text `old` with `new` through key presses, as typing
+/// would (the game's keyDown handlers see each key): caret to the end, delete
+/// `old`, type `new`.
+fn type_text(pending: &mut VecDeque<Input>, old: &str, new: &str) {
+    let n = old.chars().count();
+    for _ in 0..n {
+        pending.push_back(Input::Typed("ArrowRight".into(), 39));
+    }
+    for _ in 0..n {
+        pending.push_back(Input::Typed("Backspace".into(), 8));
+    }
+    for ch in new.chars() {
+        let code = ch.to_uppercase().next().unwrap_or(ch) as u32 as u16;
+        pending.push_back(Input::Typed(ch.to_string(), code));
+    }
+}
+
+/// Open the system keyboard on `text` and, on OK, put what was typed into the
+/// focused field in its place.
+fn edit_with_keyboard(keyboard: &mut SoftwareKeyboard, apt: &Apt, gfx: &Gfx, pending: &mut VecDeque<Input>, text: &str) {
+    keyboard.set_initial_text(Some(std::borrow::Cow::Owned(text.trim_end().to_string())));
+    if let Ok((new, Button::Right)) = keyboard.launch(apt, gfx) {
+        type_text(pending, text, &new);
+    }
+}
+
+fn pad_key(keys: KeyPad) -> Vec<(&'static str, u16)> {
+    let mut v = Vec::new();
+    for (k, name, code) in [
+        (KeyPad::DPAD_LEFT, "ArrowLeft", 37),
+        (KeyPad::DPAD_UP, "ArrowUp", 38),
+        (KeyPad::DPAD_RIGHT, "ArrowRight", 39),
+        (KeyPad::DPAD_DOWN, "ArrowDown", 40),
+        (KeyPad::A, "Enter", 13),
+        (KeyPad::B, "Backspace", 8),
+    ] {
+        if keys.contains(k) {
+            v.push((name, code));
+        }
+    }
+    v
+}
+
+// ---- Stage → bottom screen ----
+
+static COMPOSITE_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the bottom screen shows of the 640×480 stage.
+#[derive(Clone, Copy)]
+struct View {
+    /// false: whole stage averaged 2×2 to 320×240. true: a 320×240 window
+    /// of it at 1:1 (readable text), starting at `ox`, `oy`.
+    zoom: bool,
+    ox: i32,
+    oy: i32,
+}
+
+impl View {
+    /// Stage coordinates of bottom-screen pixel (x, y).
+    fn to_stage(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.zoom { (self.ox + x, self.oy + y) } else { (x * 2, y * 2) }
+    }
+    fn clamp(&mut self, sw: i32, sh: i32) {
+        self.ox = self.ox.clamp(0, (sw - 320).max(0));
+        self.oy = self.oy.clamp(0, (sh - 240).max(0));
+    }
+}
+
+/// Render the stage and write the view of it into the bottom screen's
+/// framebuffer (BGR8, stored rotated: 320 columns of 240 pixels, bottom-up).
+fn draw(stage: &mut Option<Bitmap>, fb: *mut u8, view: &mut View) {
+    let t = Instant::now();
+    reserve_player_mut(|player| {
+        let w = player.movie.rect.width() as u16;
+        let h = player.movie.rect.height() as u16;
+        let bmp = match &mut *stage {
+            Some(b) if b.width == w && b.height == h => b,
+            slot => slot.insert(Bitmap::new(w, h, 32, 32, 0, PaletteRef::BuiltIn(get_system_default_palette()))),
+        };
+        render_stage_to_bitmap(player, bmp, None);
+    });
+    COMPOSITE_US.fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    let bmp = stage.as_ref().unwrap();
+    let (sw, sh) = (bmp.width as usize, bmp.height as usize);
+    view.clamp(sw as i32, sh as i32);
+    let src = &bmp.data;
+    let fb = unsafe { std::slice::from_raw_parts_mut(fb, 320 * 240 * 3) };
+    let px = |x: usize, y: usize| -> usize { (y * sw + x) * 4 };
+    if view.zoom || (sw <= 320 && sh <= 240) {
+        let (ox, oy) = if view.zoom { (view.ox as usize, view.oy as usize) } else { (0, 0) };
+        for x in 0..320usize {
+            let col = &mut fb[x * 720..x * 720 + 720];
+            for y in 0..240usize {
+                let o = (239 - y) * 3;
+                let (sx, sy) = (ox + x, oy + y);
+                if sx < sw && sy < sh {
+                    let i = px(sx, sy);
+                    col[o] = src[i + 2];
+                    col[o + 1] = src[i + 1];
+                    col[o + 2] = src[i];
+                } else {
+                    col[o..o + 3].fill(0);
+                }
+            }
+        }
+    } else if sw == 640 && sh == 480 {
+        // Exact 2×2 box average with shifts: the ARM11 has no divide instruction.
+        for x in 0..320usize {
+            let col = &mut fb[x * 720..x * 720 + 720];
+            for y in 0..240usize {
+                let a = px(x * 2, y * 2);
+                let b = a + sw * 4;
+                let o = (239 - y) * 3;
+                for c in 0..3 {
+                    let sum = src[a + c] as u32 + src[a + 4 + c] as u32 + src[b + c] as u32 + src[b + 4 + c] as u32;
+                    col[o + 2 - c] = (sum >> 2) as u8;
+                }
+            }
+        }
+    } else {
+        // Other stage sizes: nearest pixel.
+        for x in 0..320usize {
+            let col = &mut fb[x * 720..x * 720 + 720];
+            let sx = x * sw / 320;
+            for y in 0..240usize {
+                let i = px(sx, y * sh / 240);
+                let o = (239 - y) * 3;
+                col[o] = src[i + 2];
+                col[o + 1] = src[i + 1];
+                col[o + 2] = src[i];
+            }
+        }
+    }
+}
+
+// ---- Input: sampled on its own thread ----
+
+/// A change seen by the input thread.
+enum Raw {
+    Down(KeyPad),
+    Up(KeyPad),
+    /// Stylus position on the bottom screen, or None when lifted, and when.
+    Touch(Option<(u16, u16)>, Instant),
+}
+
+static CIRCLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static INPUT_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A frame can take hundreds of milliseconds on an Old 3DS, and a tap is often
+/// shorter: reading input once per frame missed the press and the release
+/// alike. This thread, at a higher priority than the player, reads input every
+/// 4 ms and queues every change, so each tap reaches the game.
+fn spawn_input_thread() -> std::sync::mpsc::Receiver<Raw> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prio = 0x30;
+    unsafe { ctru_sys::svcGetThreadPriority(&mut prio, ctru_sys::CUR_THREAD_HANDLE) };
+    std::thread::Builder::new()
+        .spawn(move || {
+            // Lower number = higher priority: preempt the player when due.
+            unsafe { ctru_sys::svcSetThreadPriority(ctru_sys::CUR_THREAD_HANDLE, prio - 1) };
+            let mut hid = Hid::new().expect("HID");
+            let mut touching: Option<(u16, u16)> = None;
+            while !INPUT_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                hid.scan_input();
+                let down = hid.keys_down() - KeyPad::TOUCH;
+                let up = hid.keys_up() - KeyPad::TOUCH;
+                if !down.is_empty() && tx.send(Raw::Down(down)).is_err() {
+                    break;
+                }
+                if !up.is_empty() && tx.send(Raw::Up(up)).is_err() {
+                    break;
+                }
+                let now = if hid.keys_held().contains(KeyPad::TOUCH) { Some(hid.touch_position()) } else { None };
+                if now != touching {
+                    touching = now;
+                    if tx.send(Raw::Touch(now, Instant::now())).is_err() {
+                        break;
+                    }
+                }
+                let (cx, cy) = hid.circlepad_position();
+                CIRCLE.store(((cx as u16 as u32) << 16) | cy as u16 as u32, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        })
+        .expect("input thread");
+    rx
+}
+
+fn main() {
+    ctru::set_panic_hook(true);
+    // Get the panic and the buffered log onto the SD card before ctru's hook
+    // stops at its error screen. try_lock: the panic may come from inside
+    // the logger.
+    let ctru_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = LOG_FILE.try_lock() {
+            if let Some(f) = f.as_mut() {
+                let _ = writeln!(f, "[PANIC] {info}");
+                let _ = f.flush();
+            }
+        }
+        ctru_hook(info);
+    }));
+    let apt = Apt::new().expect("APT");
+    let mut hid = Hid::new().expect("HID");
+    let gfx = Gfx::new().expect("GFX");
+    let _console = Console::new(gfx.top_screen.borrow_mut());
+    *LOG_FILE.lock().unwrap() = std::fs::File::create(Path::new(ROOT).join("log.txt")).ok().map(std::io::BufWriter::new);
+    log::set_logger(&LOGGER).ok();
+    log::set_max_level(log::LevelFilter::Warn);
+    log_line(&format!("cwd {:?}", std::env::current_dir()));
+    let (heap, linear) = heap_split();
+    let split = format!("heap {:.1} MiB, linear {:.1} MiB", mib(heap as usize), mib(linear as usize));
+    println!("{split}");
+    log_line(&split);
+
+    println!("Mulle Meck on DirPlayer (Old 3DS build)");
+    let root = PathBuf::from(ROOT).join("game");
+    if !root.join("Movies").is_dir() {
+        println!("\nGame files not found.\nCopy your game/ folder to\nsdmc:{}/game/\n\nPress START to quit.", ROOT);
+        while apt.main_loop() {
+            hid.scan_input();
+            if hid.keys_down().contains(KeyPad::START) {
+                return;
+            }
+            gfx.wait_for_vblank();
+        }
+        return;
+    }
+
+    match NdspSink::new() {
+        Some(sink) => {
+            vm_rust::player::native_audio::set_lead_time(0.1);
+            vm_rust::player::native_audio::set_sink(Box::new(sink));
+        }
+        None => println!("No sound (NDSP failed; is the DSP firmware dumped?)"),
+    }
+
+    let t0 = Instant::now();
+    let mut player = block_on(boot(&root));
+    let boot_msg = vm_rust::player::reserve_player_ref(|p| {
+        format!(
+            "Booted in {:.1} s, heap {:.1} MiB, stage {}x{}, {} casts, frame {}",
+            t0.elapsed().as_secs_f64(),
+            mib(LIVE.load(std::sync::atomic::Ordering::Relaxed)),
+            p.movie.rect.width(),
+            p.movie.rect.height(),
+            p.movie.cast_manager.casts.len(),
+            p.movie.current_frame,
+        )
+    });
+    println!("{boot_msg}");
+    log_line(&boot_msg);
+    println!("Touch = mouse, A = Enter, B = Backspace,\nX = keyboard, D-pad = arrows, START = quit\nR = zoom 1:1 (circle pad pans)\n");
+
+    let mut bottom = gfx.bottom_screen.borrow_mut();
+    bottom.set_double_buffering(true);
+    let mut stage: Option<Bitmap> = None;
+    let mut pending: VecDeque<Input> = VecDeque::new();
+    let mut touching: Option<(i32, i32)> = None;
+    let mut view = View { zoom: false, ox: 160, oy: 120 };
+    let mut last_tap = (320, 240);
+    // Lifting the stylus parks the pointer off the stage one frame after the
+    // release, so the game's hand cursor and rollovers (doors swinging open)
+    // don't linger where the last tap was. See `PARK`.
+    let mut park_pending = false;
+    // Where the last tap was released, until the game has handled it: a tap
+    // on an editable field (a name box) opens the system keyboard on it.
+    let mut released_at: Option<(i32, i32)> = None;
+    let mut last_press: Option<Instant> = None;
+    let mut keyboard = SoftwareKeyboard::default();
+    let (mut frames, mut tick_ms, mut draw_ms) = (0u32, 0f64, 0f64);
+    let mut report = Instant::now();
+
+    // From here on only the input thread scans HID.
+    drop(hid);
+    let input = spawn_input_thread();
+
+    'main: while apt.main_loop() {
+        let frame_start = Instant::now();
+        while let Ok(raw) = input.try_recv() {
+            match raw {
+                Raw::Down(keys) => {
+                    if keys.contains(KeyPad::START) {
+                        break 'main;
+                    }
+                    // R: toggle the 1:1 view, centred on the last tap.
+                    if keys.contains(KeyPad::R) {
+                        view.zoom = !view.zoom;
+                        view.ox = last_tap.0 - 160;
+                        view.oy = last_tap.1 - 120;
+                    }
+                    for (k, c) in pad_key(keys) {
+                        pending.push_back(Input::KeyDown(k.into(), c));
+                    }
+                    // X: type at the caret with the system keyboard.
+                    if keys.contains(KeyPad::X) {
+                        keyboard.set_initial_text(None);
+                        if let Ok((text, Button::Right)) = keyboard.launch(&apt, &gfx) {
+                            type_text(&mut pending, "", &text);
+                        }
+                    }
+                }
+                Raw::Up(keys) => {
+                    for (k, c) in pad_key(keys) {
+                        pending.push_back(Input::KeyUp(k.into(), c));
+                    }
+                }
+                // Touch → mouse, at stage coordinates.
+                Raw::Touch(Some((tx, ty)), at) => {
+                    let pos = view.to_stage(tx as i32, ty as i32);
+                    last_tap = pos;
+                    match touching {
+                        None => {
+                            let quick = last_press.map_or(false, |t| at.duration_since(t) < Duration::from_millis(500));
+                            last_press = Some(at);
+                            park_pending = false;
+                            // A mouse reaches a button before it clicks it; a
+                            // stylus lands and presses at once. Rollover
+                            // scripts test `the mouseDown` in mouseEnter (the
+                            // garage's camera and album ignore a click that
+                            // "dragged in"), so hover for a frame first. Not
+                            // for the second press of a double tap: the
+                            // pointer is already there, and it must follow
+                            // the first within 500 ms.
+                            if !quick {
+                                pending.push_back(Input::Hover(pos.0, pos.1));
+                            }
+                            pending.push_back(Input::MouseDown(pos.0, pos.1, quick));
+                        }
+                        Some(p) if p != pos => pending.push_back(Input::MouseMove(pos.0, pos.1)),
+                        _ => {}
+                    }
+                    touching = Some(pos);
+                }
+                Raw::Touch(None, _) => {
+                    if let Some(p) = touching.take() {
+                        pending.push_back(Input::MouseUp(p.0, p.1));
+                        park_pending = true;
+                        released_at = Some(p);
+                    }
+                }
+            }
+        }
+        // Circle pad pans the 1:1 view.
+        if view.zoom {
+            let c = CIRCLE.load(std::sync::atomic::Ordering::Relaxed);
+            let (cx, cy) = ((c >> 16) as u16 as i16, c as u16 as i16);
+            if cx.abs() > 20 || cy.abs() > 20 {
+                view.ox += cx as i32 / 12;
+                view.oy -= cy as i32 / 12;
+            }
+        }
+
+        // The release has had its frame (the game reads the pointer in
+        // mouseUp, e.g. to drop a part), and no new tap is waiting.
+        if park_pending && pending.is_empty() && touching.is_none() {
+            park_pending = false;
+            if !steers_by_pointer() {
+                pending.push_back(Input::MouseMove(PARK.0, PARK.1));
+            }
+        }
+
+        // Moves go through at once; a press or a release (mouse or key) ends
+        // the batch, so the game gets a frame between them, as with a real
+        // mouse and keyboard.
+        let t = Instant::now();
+        block_on(async {
+            while let Some(ev) = pending.pop_front() {
+                let is_edge = !matches!(ev, Input::MouseMove(..));  // Hover ends the batch too
+                let was_up = matches!(ev, Input::MouseUp(..));
+                apply(&mut player, ev).await;
+                // A double tap's second press follows the first release in the
+                // same batch, so the two presses reach DirPlayer one frame apart
+                // rather than two: `the doubleClick` needs them within 500 ms.
+                if was_up && matches!(pending.front(), Some(Input::MouseDown(_, _, true))) {
+                    continue;
+                }
+                if is_edge {
+                    break;
+                }
+            }
+            tick().await;
+        });
+        tick_ms += t.elapsed().as_secs_f64() * 1000.0;
+        if let Some(p) = released_at {
+            if !pending.iter().any(|e| matches!(e, Input::MouseUp(..))) {
+                released_at = None;
+                let text = vm_rust::player::reserve_player_ref(|pl| vm_rust::player::keyboard_events::editable_text_at(pl, p.0, p.1));
+                if let Some(text) = text {
+                    edit_with_keyboard(&mut keyboard, &apt, &gfx, &mut pending, &text);
+                }
+            }
+        }
+        vm_rust::player::native_audio::pump();
+
+        let t = Instant::now();
+        draw(&mut stage, bottom.raw_framebuffer().ptr, &mut view);
+        bottom.flush_buffers();
+        bottom.swap_buffers();
+        draw_ms += t.elapsed().as_secs_f64() * 1000.0;
+        vm_rust::player::native_audio::pump();
+        frames += 1;
+
+        if report.elapsed() >= Duration::from_secs(5) {
+            let fps = frames as f64 / report.elapsed().as_secs_f64();
+            let line = format!(
+                "{:3.1}fps lingo {:4.0}ms draw {:4.0}ms (stage {:4.0}) heap {:4.1}/{:4.1}M f{}",
+                fps,
+                tick_ms / frames as f64,
+                draw_ms / frames as f64,
+                COMPOSITE_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames as f64,
+                mib(LIVE.load(std::sync::atomic::Ordering::Relaxed)),
+                mib(PEAK.load(std::sync::atomic::Ordering::Relaxed)),
+                vm_rust::player::reserve_player_ref(|p| p.movie.current_frame),
+            );
+            println!("{line}");
+            log_line(&line);
+            flush_log();
+            frames = 0;
+            tick_ms = 0.0;
+            draw_ms = 0.0;
+            report = Instant::now();
+        }
+
+        // Keep to the movie's tempo, playing sound meanwhile.
+        let budget = Duration::from_millis(tempo_ms());
+        while frame_start.elapsed() < budget {
+            block_on(run_tasks());
+            vm_rust::player::native_audio::pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // Quit the way the game's own quit key does (`systemKeys` in the `00`
+    // cast): `killall` kills `gMulleGlobals`, whose `kill` saves the player.
+    // Covers START and closing from the HOME menu.
+    for call in ["stopMovie()", "killall()"] {
+        if let Err(e) = block_on(player.eval_datum(call)) {
+            log_line(&format!("quit: {call} failed: {}", e.message));
+        }
+    }
+    INPUT_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    flush_log();
+}
