@@ -559,6 +559,16 @@ async fn headless(args: &[String]) {
     if !c.is_empty() {
         eprintln!("  of which stage compositing ms: median {:.2}  p95 {:.2}", c[c.len() / 2], c[(c.len() - 1) * 95 / 100]);
     }
+    let [full, part, none] = out.damage_counts;
+    if full + part + none > 0 {
+        eprintln!(
+            "  redraws: {full} full, {part} partial (mean {:.1}% of the stage), {none} unchanged",
+            if part > 0 { out.damage_area as f64 / part as f64 / (640.0 * 480.0) * 100.0 } else { 0.0 }
+        );
+    }
+    if out.check_frames > 0 {
+        eprintln!("  damage check: {} of {} frames differ from a full redraw", out.check_failures, out.check_frames);
+    }
 }
 
 fn main() {
