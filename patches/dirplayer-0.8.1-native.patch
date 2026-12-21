@@ -2345,7 +2345,7 @@ index 9d1fa62..e7aa2a2 100644
          }
      }
 diff --git a/vm-rust/src/player/events.rs b/vm-rust/src/player/events.rs
-index 89bfa9d..02dc6df 100644
+index 89bfa9d..a9cbd3f 100644
 --- a/vm-rust/src/player/events.rs
 +++ b/vm-rust/src/player/events.rs
 @@ -1,4 +1,4 @@
@@ -2450,7 +2450,65 @@ index 89bfa9d..02dc6df 100644
      static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
      let now_ms = crate::player::testing_shared::now_ms() as u64;
      let last = LAST_TICK_MS.swap(now_ms, Ordering::Relaxed);
-@@ -1641,9 +1674,7 @@ pub async fn player_dispatch_event_beginsprite(
+@@ -1503,6 +1536,31 @@ pub fn player_unwrap_result(result: Result<DatumRef, ScriptError>) -> DatumRef {
+     }
+ }
+ 
++/// Marks `behavior` as having received beginSprite and says whether this call
++/// is the one that should send it.
++///
++/// Director sends beginSprite once per behavior instance per sprite span.
++/// DirPlayer's `go()` changes frame synchronously, so a beginSprite handler
++/// that calls `go()` (directly or via `exitFrame me`, as Mulle Meck's
++/// SpriteAnimBH does in `init`) runs a nested frame change while the outer
++/// beginSprite dispatch is still walking its list. The nested change collected
++/// every instance whose flag was still clear and sent them beginSprite, then the
++/// outer loop sent the same instances beginSprite a second time. Claiming the
++/// flag right before each call keeps the event to one delivery per instance.
++pub fn claim_begin_sprite(behavior: &ScriptInstanceRef) -> bool {
++    reserve_player_mut(|player| {
++        match player.allocator.get_script_instance_entry_mut(behavior.id()) {
++            Some(entry) if !entry.script_instance.begin_sprite_called => {
++                entry.script_instance.begin_sprite_called = true;
++                true
++            }
++            Some(_) => false,
++            // Not a tracked instance: deliver as before.
++            None => true,
++        }
++    })
++}
++
+ pub async fn player_dispatch_event_beginsprite(
+     handler_name: Symbol,
+     args: &Vec<DatumRef>
+@@ -1617,7 +1675,12 @@ pub async fn player_dispatch_event_beginsprite(
+         return Ok(Vec::new());
+     }
+ 
+-    if frame_instances.len() > 0 {
++    // Claim the frame behaviors before the call (see claim_begin_sprite); if a
++    // nested frame change already delivered their beginSprite, skip it here.
++    let frame_claimed = frame_instances
++        .iter()
++        .fold(false, |any, (_, inst)| claim_begin_sprite(inst) || any);
++    if frame_claimed {
+         let _ = player_invoke_frame_and_movie_scripts(
+             handler_name,
+             args,
+@@ -1628,6 +1691,11 @@ pub async fn player_dispatch_event_beginsprite(
+     // Dispatch to sprite behaviors (number > 0)
+     // Set the score context before invoking each event so sprite property access works correctly
+     for (score_ref, sprite_number, behavior) in sprite_instances {
++        // A beginSprite handler earlier in this loop may have called go(), whose
++        // nested frame change already sent this instance its beginSprite.
++        if !claim_begin_sprite(&behavior) {
++            continue;
++        }
+         // Set the score context for this sprite's behavior
+         reserve_player_mut(|player| {
+             player.current_score_context = score_ref.clone();
+@@ -1641,9 +1709,7 @@ pub async fn player_dispatch_event_beginsprite(
                  });
                  return Ok(vec![]);
              }
@@ -2461,7 +2519,7 @@ index 89bfa9d..02dc6df 100644
              reserve_player_mut(|player| {
                  player.on_script_error(&err);
              });
-@@ -1731,9 +1762,7 @@ pub async fn dispatch_event_endsprite_for_score(score_ref: ScoreRef, sprite_nums
+@@ -1731,9 +1797,7 @@ pub async fn dispatch_event_endsprite_for_score(score_ref: ScoreRef, sprite_nums
                  if err.code == ScriptErrorCode::Abort {
                      break;
                  }
@@ -2472,7 +2530,7 @@ index 89bfa9d..02dc6df 100644
                  reserve_player_mut(|player| {
                      player.on_script_error(&err);
                  });
-@@ -1931,22 +1960,39 @@ pub async fn dispatch_event_to_all_behaviors(
+@@ -1931,22 +1995,39 @@ pub async fn dispatch_event_to_all_behaviors(
                  });
                  return;
              }
@@ -2526,7 +2584,7 @@ index 89bfa9d..02dc6df 100644
              let receivers = vec![behavior.clone()];
  
              if let Err(err) = player_invoke_event_to_instances(handler_name, args, &receivers).await {
-@@ -1988,13 +2034,11 @@ pub async fn dispatch_event_to_all_behaviors(
+@@ -1988,13 +2069,11 @@ pub async fn dispatch_event_to_all_behaviors(
                      });
                      return;
                  }
@@ -3672,7 +3730,7 @@ index c5775e5..26896b4 100644
              // Wrap before this word. The wrap-point sits at the start
              // of THIS word in the original line.
 diff --git a/vm-rust/src/player/handlers/movie.rs b/vm-rust/src/player/handlers/movie.rs
-index d5be5fd..b9ff230 100644
+index d5be5fd..1253a39 100644
 --- a/vm-rust/src/player/handlers/movie.rs
 +++ b/vm-rust/src/player/handlers/movie.rs
 @@ -234,7 +234,7 @@ impl MovieHandlers {
@@ -3695,7 +3753,17 @@ index d5be5fd..b9ff230 100644
                      }
                  }
  
-@@ -793,9 +791,7 @@ impl MovieHandlers {
+@@ -516,6 +514,9 @@ impl MovieHandlers {
+                 });
+ 
+                 for behavior_ref in &remaining_behaviors {
++                    if !crate::player::events::claim_begin_sprite(behavior_ref) {
++                        continue;
++                    }
+                     let receivers = vec![behavior_ref.clone()];
+                     let _ = player_invoke_targeted_event(
+                         Symbol::builtin(BuiltInSymbol::BeginSprite),
+@@ -793,9 +794,7 @@ impl MovieHandlers {
                      }
                      Err(err) => {
                          if err.code != ScriptErrorCode::Abort {
@@ -3706,7 +3774,7 @@ index d5be5fd..b9ff230 100644
                          } else {
                              return Err(err);
                          }
-@@ -860,9 +856,7 @@ impl MovieHandlers {
+@@ -860,9 +859,7 @@ impl MovieHandlers {
                          }
                      }
                      Err(err) => {
@@ -3717,7 +3785,7 @@ index d5be5fd..b9ff230 100644
                      }
                  }
              }
-@@ -969,13 +963,9 @@ impl MovieHandlers {
+@@ -969,13 +966,9 @@ impl MovieHandlers {
      pub fn get_pref(args: &Vec<DatumRef>) -> Result<DatumRef, ScriptError> {
          reserve_player_mut(|player| {
              let pref_name = player.get_datum(&args[0]).string_value()?;
@@ -3734,7 +3802,7 @@ index d5be5fd..b9ff230 100644
              }
              Ok(DatumRef::Void)
          })
-@@ -985,12 +975,8 @@ impl MovieHandlers {
+@@ -985,12 +978,8 @@ impl MovieHandlers {
          reserve_player_mut(|player| {
              let pref_name = player.get_datum(&args[0]).string_value()?;
              let pref_value = player.get_datum(&args[1]).string_value()?;
@@ -3749,7 +3817,7 @@ index d5be5fd..b9ff230 100644
              Ok(DatumRef::Void)
          })
      }
-@@ -1239,11 +1225,25 @@ impl MovieHandlers {
+@@ -1239,11 +1228,25 @@ impl MovieHandlers {
          // path (the one in mod.rs::start_movie_sequence only fires on
          // startup); without these the avatar froze on its first frame after
          // I moved the renderer's dt advance onto runtime_state.
@@ -3780,7 +3848,7 @@ index d5be5fd..b9ff230 100644
  
          reserve_player_mut(|player| {
              player.in_prepare_frame = false;
-@@ -1340,7 +1340,7 @@ impl MovieHandlers {
+@@ -1340,7 +1343,7 @@ impl MovieHandlers {
              if !in_busy_wait {
                  return false;
              }
@@ -3789,7 +3857,7 @@ index d5be5fd..b9ff230 100644
              let tempo = player.current_frame_tempo.max(1);
              let interval = 1000.0 / tempo as f64;
              if now - player.last_kb_loop_frame_ms >= interval {
-@@ -1384,7 +1384,7 @@ impl MovieHandlers {
+@@ -1384,7 +1387,7 @@ impl MovieHandlers {
          const YIELD_INTERVAL_MS: f64 = 8.0;
          let yield_now = should_yield
              && reserve_player_mut(|player| {
@@ -3798,7 +3866,7 @@ index d5be5fd..b9ff230 100644
                  if now - player.last_update_stage_yield_ms >= YIELD_INTERVAL_MS {
                      player.last_update_stage_yield_ms = now;
                      true
-@@ -1393,14 +1393,14 @@ impl MovieHandlers {
+@@ -1393,14 +1396,14 @@ impl MovieHandlers {
                  }
              });
          if yield_now {
@@ -3815,7 +3883,7 @@ index d5be5fd..b9ff230 100644
          let should_yield = reserve_player_mut(|player| {
              // Only count calls inside frame scripts (busy-wait like waitABit).
              // Reset counter when not in a frame script to prevent accumulation
-@@ -1424,7 +1424,7 @@ impl MovieHandlers {
+@@ -1424,7 +1427,7 @@ impl MovieHandlers {
  
              crate::rendering::draw_frame_immediate();
  
@@ -4001,7 +4069,7 @@ index 0000000..b9ddbe0
 +    out
 +}
 diff --git a/vm-rust/src/player/mod.rs b/vm-rust/src/player/mod.rs
-index a70aa72..e9dbe50 100644
+index a70aa72..4f70501 100644
 --- a/vm-rust/src/player/mod.rs
 +++ b/vm-rust/src/player/mod.rs
 @@ -24,6 +24,9 @@ pub mod datum_ref;
@@ -4177,7 +4245,17 @@ index a70aa72..e9dbe50 100644
          if err.code != ScriptErrorCode::Abort {
              reserve_player_mut(|player| player.on_script_error(&err));
          }
-@@ -5693,7 +5735,7 @@ async fn run_movie_init_sequence() {
+@@ -5574,6 +5616,9 @@ async fn run_movie_init_sequence() {
+     });
+ 
+     for behavior_ref in &remaining_behaviors {
++        if !crate::player::events::claim_begin_sprite(behavior_ref) {
++            continue;
++        }
+         let receivers = vec![behavior_ref.clone()];
+         let _ = player_invoke_targeted_event(
+             Symbol::builtin(BuiltInSymbol::BeginSprite),
+@@ -5693,7 +5738,7 @@ async fn run_movie_init_sequence() {
      // startMovie
      dispatch_system_event_to_timeouts(BuiltInSymbol::StartMovie, &vec![]).await;
  
@@ -4186,7 +4264,7 @@ index a70aa72..e9dbe50 100644
          if err.code != ScriptErrorCode::Abort {
              reserve_player_mut(|player| player.on_script_error(&err));
          }
-@@ -5772,25 +5814,23 @@ async fn transition_to_net_movie(task_id: u32, target: MovieFrameTarget) {
+@@ -5772,25 +5817,23 @@ async fn transition_to_net_movie(task_id: u32, target: MovieFrameTarget) {
  pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eager: bool) -> bool {
      // 1. Parse the fetched movie data
      let dir_file = reserve_player_mut(|player| {
@@ -4226,7 +4304,7 @@ index a70aa72..e9dbe50 100644
          None => {
              log::warn!("gotoNetMovie: failed to parse movie data for task {}", task_id);
              reserve_player_mut(|player| { player.pending_goto_net_movie = None; });
-@@ -5834,7 +5874,16 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
+@@ -5834,7 +5877,16 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
              // alone, and keep the old cast libraries alive: the suspended
              // frames' BytecodeHandlerContexts hold raw pointers into them
              // (Rc<Script> contents, HandlerDefs, cast `name_symbols`).
@@ -4244,7 +4322,7 @@ index a70aa72..e9dbe50 100644
              player.retired_cast_libs.push(old_casts);
          } else {
              for scope in player.scopes.iter_mut() {
-@@ -5905,7 +5954,15 @@ async fn restart_current_movie() {
+@@ -5905,7 +5957,15 @@ async fn restart_current_movie() {
          }
      };
  
@@ -4261,7 +4339,7 @@ index a70aa72..e9dbe50 100644
          Ok(f) => f,
          Err(e) => {
              log::warn!("restart: failed to re-parse movie bytes: {}", e);
-@@ -6029,6 +6086,91 @@ pub async fn fire_pending_timeouts() {
+@@ -6029,6 +6089,91 @@ pub async fn fire_pending_timeouts() {
      }
  }
  
@@ -4353,7 +4431,17 @@ index a70aa72..e9dbe50 100644
  pub async fn run_single_frame() -> (bool, bool) {
      let (mut is_playing, mut is_script_paused) = reserve_player_ref(|player| {
          (player.is_playing, player.is_script_paused)
-@@ -7022,63 +7164,7 @@ pub async fn run_frame_loop() {
+@@ -6459,6 +6604,9 @@ pub async fn run_single_frame() -> (bool, bool) {
+     });
+ 
+     for behavior_ref in &remaining_behaviors {
++        if !crate::player::events::claim_begin_sprite(behavior_ref) {
++            continue;
++        }
+         let receivers = vec![behavior_ref.clone()];
+         let _ = player_invoke_event_to_instances(
+             Symbol::builtin(BuiltInSymbol::BeginSprite),
+@@ -7022,63 +7170,7 @@ pub async fn run_frame_loop() {
              return;
          }
  
@@ -4418,7 +4506,7 @@ index a70aa72..e9dbe50 100644
  
          // Also check after frame execution: if scripts tried to access a Flash
          // instance that doesn't exist yet, wait for Ruffle to finish loading.
-@@ -7094,13 +7180,7 @@ pub async fn run_frame_loop() {
+@@ -7094,13 +7186,7 @@ pub async fn run_frame_loop() {
              debug!("[Flash] Ruffle instance ready, resuming frame loop.");
          }
  
@@ -4433,7 +4521,7 @@ index a70aa72..e9dbe50 100644
  
          // Get the target frame delay based on the tempo for the current frame
          let target_delay_ms = reserve_player_ref(|player| {
-@@ -7295,8 +7375,14 @@ pub async fn player_trigger_error_pause(
+@@ -7295,8 +7381,14 @@ pub async fn player_trigger_error_pause(
      }
  }
  
