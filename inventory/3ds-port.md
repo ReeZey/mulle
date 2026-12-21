@@ -14,6 +14,7 @@ cd native && cargo build --release
 - Needs SDL2 and the `game/` folder from [dirplayer-plan.md](dirplayer-plan.md). `MULLE_GAME` and `MULLE_FONT` override the paths.
 - Saves go to `game/Save/` (one JSON file per key, written atomically). It's the same data the browser keeps in `localStorage`. The game writes them only at login, when leaving the car album after saving a car, and on its own quit (`killall()` kills `gMulleGlobals`, which saves). So closing the window, START on the 3DS, and closing from the HOME menu run that quit (`stopMovie()`, `killall()`) first; otherwise everything since login was lost.
 - `MULLE_BITMAP_CACHE_MB` sets the budget for decoded images (default 16).
+- The stage is redrawn incrementally (see "Redrawing only what changed"). `MULLE_DAMAGE=0` redraws every frame in full; `MULLE_DAMAGE_CHECK=1` also renders each frame in full and reports frames that differ (images of the first five go to `MULLE_DAMAGE_CHECK_DIR`); `MULLE_DAMAGE_LOG=1` prints why each full redraw happened, `=2` also the rects of partial ones. Headless runs end with a count of full, partial and unchanged frames.
 
 Headless mode runs a script and reports timings and memory. Coordinates are 3DS bottom-screen pixels:
 
@@ -63,6 +64,7 @@ These are in [`patches/dirplayer-0.8.1-native.patch`](../patches/dirplayer-0.8.1
 | Storage | `storage_set` writes a `.tmp` file and renames it; the 3DS can't rename onto an existing file, so it removes the old one first |
 | Keyboard | `keyboard_events::editable_text_at(x, y)`: the text of the editable field under a point, for hosts with an on-screen keyboard |
 | Diagnostics | `src/player/mem_report.rs`, plus `BitmapManager::usage_by_depth` / `cache_stats` and `SoundChunk::data_len` |
+| Incremental redraw | `src/rendering_damage.rs` (`StageDamage`), with hooks in the stage renderer's sprite loop (`begin_channel`), `copy_pixels_with_params` (`clip_copy`) and `BitmapManager::content_version`. See "Redrawing only what changed" |
 
 The front end drives the VM through the native test harness (`TestPlayer`). It calls `run_single_frame` + `run_frame_epilogue` at the movie's tempo, and yields to the async executor every frame, because spawned tasks such as sound decoding only run while the main future is pending.
 
@@ -180,6 +182,29 @@ The 2×2 downscale in the front end uses shifts. The ARM11 has no divide instruc
 
 Desktop frames on the route are pixel-identical except for animation frames picked by the clock (lip sync, gestures, the dog). Desktop compositing went from 9.8 ms to 1.9 ms. Azahar's CPU timing is approximate, so real hardware will differ.
 
+### Frame time on hardware
+
+The 3DS build writes a breakdown of each frame to `log.txt` every 5 s: average milliseconds per frame in `input` (tap and key handlers), `tasks` (async tasks and timeouts), `frame` (`run_single_frame`: the score and frame scripts), `idle` (the idle event, sound channels, cue points), `audio` (mixing), `stage` (compositing), `blit` (stage to framebuffer), `swap` and `wait` (time left before the tempo's next frame), largest first, then the same for the slowest frame of the period. `wait` near 0 means the frame is over budget.
+
+Mulle Meck's tempo is 12 fps (15 in the junk yard), so 83 ms is the whole budget. Measured on an Old 3DS (2026-12-21), before incremental redraw:
+
+| Scene | fps | stage | frame Lingo | input | blit | audio |
+|---|---|---|---|---|---|---|
+| Garage `03` | 7.7–9 | 44–48 | 23–33 | 17–21 | 19 | 4–7 |
+| Junk yard `02` | 6–12 | 37–60 | 19–30 | 0–42 | 19 | 4–6 |
+| Road `05` | 7.6–8.7 | 32–41 | 50–59 | 3–5 | 19 | 4 |
+| `12` | 11.4 | 18–27 | 1–7 | 0 | 19 | 2 |
+
+Not fixed yet: frame Lingo is 100–200× its desktop time (the road worst), taps cost 150–900 ms, and the first frames of a movie (loading it) take 5–24 s. On hardware the blit costs 19 ms (6 ms in Azahar).
+
+### Redrawing only what changed
+
+`StageDamage::render` (`rendering_damage.rs`) replaces `render_stage_to_bitmap` in both front ends. It keys every sprite the renderer would draw (member, the sprite properties that affect drawing, the concrete rect, and the member's content: a bitmap's `content_version`, a shape's `ShapeInfo`, a field's text, style and selection). Sprites whose key changed, appeared or left mark their old and new rects. Only those rects are cleared and redrawn, by the ordinary renderer: sprites missing the rect are skipped, and unscaled, unrotated, unflipped copies onto the stage are trimmed to it. Other draws (text, scaled bitmaps) are drawn whole and what they wrote outside the rects is put back from the previous frame. Text members, film loops, buttons and a focused field (its caret blinks on the clock) are redrawn every frame. Trails, rotation, skew, quads, palette or background changes, a damaged area over 60% of the stage, or a copy that should have clipped but didn't, give a full redraw. The 3DS front end copies only the damaged screen pixels, this frame's and the last frame's, since the bottom screen is double buffered; a view change or a gap over 500 ms (system keyboard, HOME menu) copies everything.
+
+Checked with `MULLE_DAMAGE_CHECK=1` on five headless routes (login and intro; garage, junk-yard piles and back; garage, yard `04` and road `05` with a finished car; a new player typing a name; dragging parts in the junk yard): 5846 frames, all identical to a full redraw. Two bugs it found: overlapping rects drawn in separate passes, and a scaled sprite (drawn whole) painting over an earlier pass's rect; rects sharing such a sprite are now merged.
+
+In Azahar the login screen went from 23 ms stage and 6 ms blit to 5 ms and under 1 ms, and the junk yard runs at 13–22 ms stage and 2–5 ms blit. Not yet measured on hardware.
+
 ### Loading the road (movie `05`)
 
 The player's first session ran out of memory entering the road, with about 56 MiB of heap in Azahar. On the desktop, with the player's save (`peaksites` profiles the allocations live at the highest peak):
@@ -209,7 +234,7 @@ Fix: no input, queued event or `cuePassed` reaches a movie whose init is pending
 3. ~~**Shrink the binary.**~~ Mostly done; see "Binary size" above. Optional next cut: Shockwave 3D and physics behind a cargo feature (about 1.3 MB).
 4. **Text.** Embed one small font and rasterize system-font fields with it (e.g. `fontdue`, pure Rust). The login name list and the diploma need it.
 5. ~~**The 3DS front end.**~~ Runs in Azahar (Old 3DS mode); see "The 3DS build" above. Not yet checked: real hardware, sound (Azahar needs a `dspfirm.cdc` on its SD card), and swkbd name entry.
-6. **Frame rate.** Scenes run at 9–14 fps in Azahar. Next: dirty rectangles (most frames change a small area), or composite straight at 320×240. Check on hardware first, since Azahar's timing is approximate.
+6. **Frame rate.** Hardware ran the garage, junk yard and road at 7.6–9 fps (see "Frame time on hardware"). Incremental redraw is done (not yet measured on hardware). Next: profile frame Lingo per handler (50–59 ms a frame on the road), tap handlers, and movie loading (5–24 s).
 7. **Memory past the road.** Not yet measured: the destinations (`82`–`94`), saving cars (`06`), the diploma (`08`), and long sessions. The scene-change pause is now parsing the new movie and its score (the shared casts are cached). The parsed score and cast indexes of linked files are the largest remaining items.
 
 Steps 1–3 can be developed and measured on the desktop with `native/`. The memory report and the headless scripts show progress against the 64 MB budget before any 3DS hardware is involved.

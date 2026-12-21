@@ -640,10 +640,10 @@ index 4bf125a..aa24caa 100644
  
          match chunks::make_chunk(dir_file.endian, &mut rifx, chunk_info.fourcc, raw_bytes) {
 diff --git a/vm-rust/src/lib.rs b/vm-rust/src/lib.rs
-index ebea867..0acd96c 100644
+index ebea867..b9f845b 100644
 --- a/vm-rust/src/lib.rs
 +++ b/vm-rust/src/lib.rs
-@@ -2,12 +2,14 @@
+@@ -2,12 +2,15 @@
  pub mod cursor;
  pub mod io;
  pub mod js_api;
@@ -651,6 +651,7 @@ index ebea867..0acd96c 100644
 +pub mod rt;
  pub mod player;
  pub mod rendering;
++pub mod rendering_damage;
  pub mod rendering_gpu;
  pub mod utils;
  
@@ -1019,7 +1020,7 @@ index 155eb85..6836451 100644
      // Always resolve all 256 entries. The internal bit_depth may be wider
      // than original_bit_depth (e.g. 1-bit stored as 8-bit), so
 diff --git a/vm-rust/src/player/bitmap/drawing.rs b/vm-rust/src/player/bitmap/drawing.rs
-index e5ff13c..1540743 100644
+index e5ff13c..64961fe 100644
 --- a/vm-rust/src/player/bitmap/drawing.rs
 +++ b/vm-rust/src/player/bitmap/drawing.rs
 @@ -47,6 +47,36 @@ pub struct CopyPixelsParams<'a> {
@@ -1117,7 +1118,32 @@ index e5ff13c..1540743 100644
          for y in y1..y2 {
              let row = pattern[(y - y1).rem_euclid(8) as usize];
              for x in x1..x2 {
-@@ -2354,7 +2421,7 @@ impl Bitmap {
+@@ -2122,6 +2189,13 @@ impl Bitmap {
+         self.matte = None;
+         self.mark_dirty();
+ 
++        // During an incremental stage redraw, keep to the rect being redrawn.
++        let Some((dst_rect, src_rect, clipped)) =
++            crate::rendering_damage::clip_copy(self.data.as_ptr(), dst_rect, src_rect, params)
++        else {
++            return;
++        };
++
+         let ink = params.ink;
+         let alpha = params.blend as f32 / 100.0;
+         let mask_image = params.mask_image;
+@@ -2190,7 +2264,9 @@ impl Bitmap {
+         let src_h = src_rect.height() as f64;
+ 
+         // For rotation: use original rect dimensions for scaling, not expanded bounding box
+-        let (scale_w, scale_h) = if let Some(orig_rect) = &params.original_dst_rect {
++        // A clipped copy is unrotated with original_dst_rect == dst_rect
++        // before clipping, so the (clipped) dst rect gives the same scale.
++        let (scale_w, scale_h) = if let Some(orig_rect) = params.original_dst_rect.as_ref().filter(|_| !clipped) {
+             (
+                 (orig_rect.right - orig_rect.left) as f64,
+                 (orig_rect.bottom - orig_rect.top) as f64,
+@@ -2354,7 +2430,7 @@ impl Bitmap {
              && ((ink == 0 && src.original_bit_depth <= 8)
                  || (ink == 8 && (src.original_bit_depth <= 8 || (src.original_bit_depth == 32 && !src.use_alpha))));
  
@@ -1126,7 +1152,7 @@ index e5ff13c..1540743 100644
  
          // ----------------------------------------------------------
          // 32-bit matte key color:
-@@ -2370,7 +2437,26 @@ impl Bitmap {
+@@ -2370,7 +2446,26 @@ impl Bitmap {
                  None
              };
  
@@ -1154,7 +1180,7 @@ index e5ff13c..1540743 100644
              let width = src.width as usize;
              let height = src.height as usize;
  
-@@ -2426,6 +2512,19 @@ impl Bitmap {
+@@ -2426,6 +2521,19 @@ impl Bitmap {
                  if y + 1 < height { stack.push((x, y + 1)); }
              }
  
@@ -1174,7 +1200,7 @@ index e5ff13c..1540743 100644
              matte_mask = Some(mask);
          }
  
-@@ -2582,6 +2681,114 @@ impl Bitmap {
+@@ -2582,6 +2690,114 @@ impl Bitmap {
              }
          }
  
@@ -1289,7 +1315,7 @@ index e5ff13c..1540743 100644
          // ---------------- Pixel loop ----------------
          // Invalidate the cached matte ONCE for the whole blit. `set_pixel_fast`
          // used to do this per pixel. (The early-return fast paths above each
-@@ -2600,65 +2807,82 @@ impl Bitmap {
+@@ -2600,65 +2816,82 @@ impl Bitmap {
                  // ----------------------------------------------------------
                  // SPRITE ROTATION & SKEW: Apply transforms to destination coordinates
                  // ----------------------------------------------------------
@@ -1421,7 +1447,7 @@ index e5ff13c..1540743 100644
                  if src_rect.left > src_max_x || src_rect.top > src_max_y {
                      continue;
                  }
-@@ -4185,6 +4409,53 @@ impl Bitmap {
+@@ -4185,6 +4418,53 @@ impl Bitmap {
                      self.fill_rect(x1, y1, x2, y2, fg_rgb, palettes, alpha);
                  }
              }
@@ -1476,7 +1502,7 @@ index e5ff13c..1540743 100644
              // Non-copy ink: use temp bitmap + copy_pixels for proper ink handling
              let w = (x2 - x1).max(1);
 diff --git a/vm-rust/src/player/bitmap/manager.rs b/vm-rust/src/player/bitmap/manager.rs
-index e55d172..c6f0fb6 100644
+index e55d172..597bd87 100644
 --- a/vm-rust/src/player/bitmap/manager.rs
 +++ b/vm-rust/src/player/bitmap/manager.rs
 @@ -1,6 +1,51 @@
@@ -1696,7 +1722,7 @@ index e55d172..c6f0fb6 100644
          // Increment version to indicate the bitmap has changed
          // This allows texture caches to know when to re-upload
          if let Some(old_bitmap) = self.bitmaps.get(&bitmap_ref) {
-@@ -77,13 +258,41 @@ impl BitmapManager {
+@@ -77,13 +258,56 @@ impl BitmapManager {
          self.bitmaps.insert(bitmap_ref, bitmap);
      }
  
@@ -1707,6 +1733,21 @@ index e55d172..c6f0fb6 100644
 +            self.bitmaps.remove(&bitmap_ref);
 +            self.forget_lazy(bitmap_ref);
 +        }
++    }
++
++    /// Changes whenever the image's pixels or palette may have, without
++    /// decoding a lazy bitmap. For incremental redraws.
++    pub fn content_version(&self, bitmap_ref: BitmapRef) -> Option<(bool, u64)> {
++        if let Some(b) = self.bitmaps.get(&bitmap_ref) {
++            return Some((false, b.version as u64));
++        }
++        // A lazy bitmap's pixels are fixed; only its palette can change.
++        self.lazy.get(&bitmap_ref).map(|l| {
++            use std::hash::{Hash, Hasher};
++            let mut h = std::collections::hash_map::DefaultHasher::new();
++            format!("{:?}", l.palette_override).hash(&mut h);
++            (true, h.finish())
++        })
 +    }
 +
      #[allow(dead_code)]
@@ -1739,7 +1780,7 @@ index e55d172..c6f0fb6 100644
          // Increment version when giving mutable access, as the bitmap may be modified
          // This ensures texture caches know to re-upload the texture
          if let Some(bitmap) = self.bitmaps.get_mut(&bitmap_ref) {
-@@ -118,3 +327,25 @@ impl BitmapManager {
+@@ -118,3 +342,25 @@ impl BitmapManager {
          }
      }
  }
@@ -5565,7 +5606,7 @@ index cfef474..f681258 100644
  }
  
 diff --git a/vm-rust/src/rendering.rs b/vm-rust/src/rendering.rs
-index 7b879c9..763c576 100644
+index 7b879c9..475bf74 100644
 --- a/vm-rust/src/rendering.rs
 +++ b/vm-rust/src/rendering.rs
 @@ -5,7 +5,7 @@ use std::{
@@ -5690,7 +5731,19 @@ index 7b879c9..763c576 100644
                          &player.movie.cast_manager,
                          &font_name,
                          None,
-@@ -1973,7 +2002,8 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -1937,6 +1966,11 @@ pub fn render_score_to_bitmap_with_offset(
+     }
+ 
+     for channel_num in sorted_channel_numbers {
++        // Incremental redraw (rendering_damage): sprites outside the rect
++        // being redrawn are skipped.
++        if matches!(score_source, ScoreRef::Stage) && crate::rendering_damage::begin_channel(channel_num) {
++            continue;
++        }
+         let member_ref = {
+             let score = get_score(&player.movie, score_source).unwrap();
+             let sprite = score.get_sprite(channel_num);
+@@ -1973,7 +2007,8 @@ pub fn render_score_to_bitmap_with_offset(
              continue;
          }
          let member = member.unwrap();
@@ -5700,7 +5753,7 @@ index 7b879c9..763c576 100644
          // Debug: log each channel being rendered on stage
          if matches!(score_source, ScoreRef::Stage) {
              debug!(
-@@ -2027,17 +2057,16 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2027,17 +2062,16 @@ pub fn render_score_to_bitmap_with_offset(
                      None
                  };
  
@@ -5722,7 +5775,7 @@ index 7b879c9..763c576 100644
                      Some(src_bitmap.matte.as_ref().unwrap())
                  } else {
                      None
-@@ -2257,6 +2286,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2257,6 +2291,7 @@ pub fn render_score_to_bitmap_with_offset(
  
                  let font_opt = get_or_load_font_with_id(
                      &mut player.font_manager,
@@ -5730,7 +5783,7 @@ index 7b879c9..763c576 100644
                      &player.movie.cast_manager,
                      &field_member.font,
                      Some(field_member.font_size),
-@@ -2457,6 +2487,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2457,6 +2492,7 @@ pub fn render_score_to_bitmap_with_offset(
  
                  let font_opt = get_or_load_font_with_id(
                      &mut player.font_manager,
@@ -5738,7 +5791,7 @@ index 7b879c9..763c576 100644
                      &player.movie.cast_manager,
                      &field.font,
                      Some(field.font_size),
-@@ -2730,6 +2761,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2730,6 +2766,7 @@ pub fn render_score_to_bitmap_with_offset(
                  // Try to load font with specified style first
                  let mut font_opt = get_or_load_font(
                      &mut player.font_manager,
@@ -5746,7 +5799,7 @@ index 7b879c9..763c576 100644
                      &player.movie.cast_manager,
                      &font_name,
                      Some(font_size),
-@@ -2743,6 +2775,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2743,6 +2780,7 @@ pub fn render_score_to_bitmap_with_offset(
                      );
                      font_opt = get_or_load_font(
                          &mut player.font_manager,
@@ -5754,7 +5807,7 @@ index 7b879c9..763c576 100644
                          &player.movie.cast_manager,
                          &font_name,
                          Some(font_size),
-@@ -2757,6 +2790,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2757,6 +2795,7 @@ pub fn render_score_to_bitmap_with_offset(
                      );
                      font_opt = get_or_load_font(
                          &mut player.font_manager,
@@ -5762,7 +5815,7 @@ index 7b879c9..763c576 100644
                          &player.movie.cast_manager,
                          &font_name,
                          None,
-@@ -4235,3 +4269,61 @@ pub fn has_swf_signature(data: &[u8]) -> bool {
+@@ -4235,3 +4274,61 @@ pub fn has_swf_signature(data: &[u8]) -> bool {
      let sig = &data[0..3];
      sig == b"FWS" || sig == b"CWS" || sig == b"ZWS"
  }
@@ -5823,6 +5876,463 @@ index 7b879c9..763c576 100644
 +            });
 +        }
 +    }
++}
+diff --git a/vm-rust/src/rendering_damage.rs b/vm-rust/src/rendering_damage.rs
+new file mode 100644
+index 0000000..3fd43fb
+--- /dev/null
++++ b/vm-rust/src/rendering_damage.rs
+@@ -0,0 +1,451 @@
++//! Incremental stage rendering: redraw only what changed since the last frame.
++//!
++//! `render_stage_to_bitmap` clears the whole stage and draws every sprite each
++//! frame. On a slow CPU (the Old 3DS's 268 MHz ARM11) that is 30–60 ms a frame
++//! for a 640×480 stage, although most frames change only a small area: a mouth,
++//! a dog's tail, a moving part.
++//!
++//! [`StageDamage::render`] keeps the last frame. Each frame it takes a key of
++//! every sprite the renderer would draw: its member, everything on the sprite
++//! that affects drawing, and the version of the member's image. Sprites whose
++//! key changed, appeared or went away mark their old and new rects as damaged.
++//! Only the damaged rects are then cleared and redrawn, by the ordinary
++//! renderer with two restrictions ([`Pass`]):
++//!
++//! - sprites whose rect misses the damaged rect are skipped, and
++//! - unscaled, unrotated, unflipped `copy_pixels_with_params` onto the stage
++//!   are trimmed to the damaged rect ([`clip_copy`]). That covers bitmap
++//!   sprites, the bulk of the work.
++//!
++//! Anything else (text, shapes, scaled or rotated bitmaps) is drawn whole, and
++//! the pixels it wrote outside the damaged rects are put back from the copy of
++//! the last frame.
++//!
++//! Bitmap, shape and field members are part of the key. Other members can
++//! change without the key seeing it (a text member's styled text, a film
++//! loop's frame, a button), so sprites of those types are redrawn every frame,
++//! and so is a field with the keyboard focus, whose caret blinks on the clock. Anything the scheme can't bound (trails, a
++//! rotated, skewed or quad sprite, or a copy it was told it could clip but
++//! couldn't) falls back to a full redraw.
++//!
++//! The result says which rects changed, so a host can also copy only those to
++//! the screen.
++
++use std::cell::RefCell;
++use std::hash::{Hash, Hasher};
++
++use crate::player::bitmap::bitmap::{get_system_default_palette, Bitmap, PaletteRef, PaletteTableScope};
++use crate::player::bitmap::drawing::CopyPixelsParams;
++use crate::player::cast_member::CastMemberType;
++use crate::player::geometry::IntRect;
++use crate::player::score::{get_concrete_sprite_rect, ScoreRef};
++use crate::player::DirPlayer;
++use crate::rendering::render_score_to_bitmap_with_offset;
++
++/// What changed on the stage bitmap in one call of [`StageDamage::render`].
++#[derive(Debug, Clone)]
++pub enum Damage {
++    /// Nothing; the bitmap holds the same image as before.
++    None,
++    /// The whole stage was redrawn.
++    Full,
++    /// Only these rects (clamped to the stage, non-overlapping not guaranteed).
++    Rects(Vec<IntRect>),
++}
++
++/// One drawn sprite, as of the last frame.
++#[derive(Clone)]
++struct SpriteState {
++    channel: i16,
++    key: u64,
++    rect: IntRect,
++    /// Redrawn every frame: its member can change in ways the key can't see.
++    volatile: bool,
++    /// Expected to be drawn only through clip-able copies, so nothing it draws
++    /// lands outside the damaged rect.
++    clip_safe: bool,
++}
++
++/// Keeps the previous frame and the sprites it was drawn from.
++pub struct StageDamage {
++    sprites: Vec<SpriteState>,
++    global: u64,
++    /// The last complete frame, to put back what unclipped draws overwrite.
++    prev: Vec<u8>,
++    valid: bool,
++    /// Damaged area above which one full redraw is cheaper, as a fraction of
++    /// the stage.
++    pub full_threshold: f32,
++    /// Most rects to redraw separately; more are merged.
++    pub max_rects: usize,
++    /// Why the last full redraw happened, for diagnostics.
++    pub full_reason: &'static str,
++}
++
++/// The pass in progress: which bitmap is the stage, which rect is being
++/// redrawn, and which channels to skip.
++struct Pass {
++    target: *const u8,
++    clip: IntRect,
++    skip: Vec<i16>,
++    /// Channels expected to draw only through clip-able copies.
++    clip_safe: Vec<i16>,
++    /// The channel being drawn is one of `clip_safe`.
++    current_safe: bool,
++    /// A copy from a `clip_safe` channel couldn't be clipped.
++    stray: bool,
++}
++
++thread_local! {
++    static PASS: RefCell<Option<Pass>> = const { RefCell::new(None) };
++}
++
++/// Called by the stage renderer before it draws `channel`: whether to skip
++/// it in the current pass.
++pub fn begin_channel(channel: i16) -> bool {
++    PASS.with(|p| {
++        let mut p = p.borrow_mut();
++        let Some(pass) = p.as_mut() else { return false };
++        pass.current_safe = pass.clip_safe.contains(&channel);
++        pass.skip.contains(&channel)
++    })
++}
++
++/// Trim a copy onto the stage bitmap to the rect being redrawn. Returns the
++/// (dst, src) rects to use and whether they were trimmed, or `None` when
++/// nothing of it is inside the rect. Copies that aren't onto the stage, or
++/// that are scaled, rotated, skewed or flipped, pass unchanged.
++///
++/// A trimmed copy must ignore `original_dst_rect`, which is only allowed
++/// when it equals the untrimmed dst rect (it sets the scale, which is 1).
++pub fn clip_copy(
++    target: *const u8,
++    dst_rect: IntRect,
++    src_rect: IntRect,
++    params: &CopyPixelsParams,
++) -> Option<(IntRect, IntRect, bool)> {
++    PASS.with(|p| {
++        let mut p = p.borrow_mut();
++        let Some(pass) = p.as_mut().filter(|p| p.target == target) else {
++            return Some((dst_rect, src_rect, false));
++        };
++        let plain = params.rotation.abs() <= 0.1
++            && params.skew == 0.0
++            && params.original_dst_rect.as_ref().map_or(true, |o| {
++                (o.left, o.top, o.right, o.bottom) == (dst_rect.left, dst_rect.top, dst_rect.right, dst_rect.bottom)
++            })
++            && dst_rect.right >= dst_rect.left
++            && dst_rect.bottom >= dst_rect.top
++            && dst_rect.width() == src_rect.width()
++            && dst_rect.height() == src_rect.height();
++        if !plain {
++            // Drawn whole; put back afterwards unless the sprite was expected
++            // to be clip-able, in which case nobody will.
++            pass.stray |= pass.current_safe;
++            return Some((dst_rect, src_rect, false));
++        }
++        let c = &pass.clip;
++        let left = dst_rect.left.max(c.left);
++        let top = dst_rect.top.max(c.top);
++        let right = dst_rect.right.min(c.right);
++        let bottom = dst_rect.bottom.min(c.bottom);
++        if left >= right || top >= bottom {
++            return None;
++        }
++        let (dx, dy) = (left - dst_rect.left, top - dst_rect.top);
++        let src = IntRect::from(src_rect.left + dx, src_rect.top + dy, src_rect.left + dx + (right - left), src_rect.top + dy + (bottom - top));
++        Some((IntRect::from(left, top, right, bottom), src, true))
++    })
++}
++
++fn area(r: &IntRect) -> i64 {
++    (r.width().max(0) as i64) * (r.height().max(0) as i64)
++}
++
++fn union(a: &IntRect, b: &IntRect) -> IntRect {
++    IntRect::from(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
++}
++
++fn overlaps(a: &IntRect, b: &IntRect) -> bool {
++    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
++}
++
++/// Merge rects that overlap or nearly so, then the cheapest pairs until at
++/// most `max` remain. Rects that one of `unclipped` touches are merged too:
++/// that sprite is drawn whole in each pass it is part of, and a later pass
++/// would paint over an earlier pass's finished rect.
++fn merge_rects(mut rects: Vec<IntRect>, max: usize, unclipped: &[&IntRect]) -> Vec<IntRect> {
++    // Overlapping rects first (else their overlap is drawn twice, and
++    // blended inks would apply twice), and rects sharing an unclipped sprite.
++    'again: loop {
++        for i in 0..rects.len() {
++            for j in i + 1..rects.len() {
++                let linked = overlaps(&rects[i], &rects[j])
++                    || unclipped.iter().any(|u| overlaps(u, &rects[i]) && overlaps(u, &rects[j]));
++                if linked {
++                    let u = union(&rects[i], &rects[j]);
++                    rects.swap_remove(j);
++                    rects[i] = u;
++                    continue 'again;
++                }
++            }
++        }
++        break;
++    }
++    loop {
++        let mut best: Option<(i64, usize, usize)> = None;
++        for i in 0..rects.len() {
++            for j in i + 1..rects.len() {
++                let u = union(&rects[i], &rects[j]);
++                // Extra area drawn by merging the two.
++                let cost = area(&u) - area(&rects[i]) - area(&rects[j]);
++                if best.map_or(true, |b| cost < b.0) {
++                    best = Some((cost, i, j));
++                }
++            }
++        }
++        let Some((cost, i, j)) = best else { break };
++        // Close ones merge too, since each pass costs a walk of the sprite
++        // list. The union may now overlap a third rect, so start over.
++        if cost <= 4096 || rects.len() > max {
++            let u = union(&rects[i], &rects[j]);
++            rects.swap_remove(j);
++            rects[i] = u;
++            return merge_rects(rects, max, unclipped);
++        } else {
++            break;
++        }
++    }
++    rects
++}
++
++impl StageDamage {
++    pub fn new() -> StageDamage {
++        StageDamage { sprites: Vec::new(), global: 0, prev: Vec::new(), valid: false, full_threshold: 0.6, max_rects: 6, full_reason: "" }
++    }
++
++    /// Forget the last frame: the next render is full.
++    pub fn invalidate(&mut self) {
++        self.valid = false;
++    }
++
++    /// Bring `bitmap` up to date with the stage, redrawing as little as
++    /// possible. `bitmap` must be the one passed last time, unmodified since.
++    pub fn render(&mut self, player: &mut DirPlayer, bitmap: &mut Bitmap) -> Damage {
++        let _palettes = PaletteTableScope::new();
++        let (global, sprites, can_track) = Self::snapshot(player, bitmap);
++        let stage = IntRect::from(0, 0, bitmap.width as i32, bitmap.height as i32);
++
++        self.full_reason = if !self.valid || self.prev.len() != bitmap.data.len() {
++            "first frame"
++        } else if !can_track {
++            "untrackable sprite"
++        } else if global != self.global {
++            "stage changed"
++        } else {
++            "large area"
++        };
++        let rects = if self.full_reason == "large area" { self.damaged_rects(&sprites, &stage) } else { None };
++        let damage = match rects {
++            Some(r) if r.is_empty() => Damage::None,
++            Some(r) => match self.redraw(player, bitmap, &sprites, &r) {
++                true => Damage::Rects(r),
++                false => {
++                    self.full_reason = "unclipped copy";
++                    self.full(player, bitmap)
++                }
++            },
++            None => self.full(player, bitmap),
++        };
++        self.sprites = sprites;
++        self.global = global;
++        damage
++    }
++
++    fn full(&mut self, player: &mut DirPlayer, bitmap: &mut Bitmap) -> Damage {
++        let rect = IntRect::from(0, 0, player.movie.rect.width(), player.movie.rect.height());
++        render_score_to_bitmap_with_offset(player, &ScoreRef::Stage, bitmap, None, rect, (0, 0), None);
++        self.prev.clear();
++        self.prev.extend_from_slice(&bitmap.data);
++        self.valid = true;
++        Damage::Full
++    }
++
++    /// The rects to redraw, or `None` when a full redraw is better.
++    fn damaged_rects(&self, now: &[SpriteState], stage: &IntRect) -> Option<Vec<IntRect>> {
++        let mut rects = Vec::new();
++        for s in now {
++            match self.sprites.iter().find(|o| o.channel == s.channel) {
++                Some(o) if o.key == s.key && !s.volatile => {}
++                Some(o) => {
++                    rects.push(o.rect.clone());
++                    rects.push(s.rect.clone());
++                }
++                None => rects.push(s.rect.clone()),
++            }
++        }
++        for o in &self.sprites {
++            if !now.iter().any(|s| s.channel == o.channel) {
++                rects.push(o.rect.clone());
++            }
++        }
++        let rects: Vec<IntRect> = rects
++            .into_iter()
++            .map(|r| r.intersect(stage))
++            .filter(|r| r.width() > 0 && r.height() > 0)
++            .collect();
++        let unclipped: Vec<&IntRect> = now.iter().filter(|s| !s.clip_safe).map(|s| &s.rect).collect();
++        let rects = merge_rects(rects, self.max_rects, &unclipped);
++        let total: i64 = rects.iter().map(area).sum();
++        if total as f32 > area(stage) as f32 * self.full_threshold {
++            return None;
++        }
++        Some(rects)
++    }
++
++    /// Redraw `rects`. False if a draw escaped its clip and the frame needs a
++    /// full redraw instead.
++    fn redraw(&mut self, player: &mut DirPlayer, bitmap: &mut Bitmap, sprites: &[SpriteState], rects: &[IntRect]) -> bool {
++        let mut unclipped: Vec<IntRect> = Vec::new();
++        for clip in rects {
++            let skip = sprites.iter().filter(|s| !overlaps(&s.rect, clip)).map(|s| s.channel).collect();
++            for s in sprites.iter().filter(|s| !s.clip_safe && overlaps(&s.rect, clip)) {
++                unclipped.push(s.rect.clone());
++            }
++            let clip_safe = sprites.iter().filter(|s| s.clip_safe).map(|s| s.channel).collect();
++            PASS.with(|p| {
++                *p.borrow_mut() = Some(Pass { target: bitmap.data.as_ptr(), clip: clip.clone(), skip, clip_safe, current_safe: false, stray: false })
++            });
++            render_score_to_bitmap_with_offset(player, &ScoreRef::Stage, bitmap, None, clip.clone(), (0, 0), None);
++            let stray = PASS.with(|p| p.borrow_mut().take().is_some_and(|p| p.stray));
++            if stray {
++                return false;
++            }
++        }
++        let (w, h) = (bitmap.width as i32, bitmap.height as i32);
++        let row_bytes = w as usize * 4;
++        // Put back what unclipped draws wrote outside the redrawn rects.
++        for u in &unclipped {
++            let u = u.intersect(&IntRect::from(0, 0, w, h));
++            for y in u.top..u.bottom {
++                let mut x = u.left;
++                while x < u.right {
++                    // Skip spans inside a redrawn rect.
++                    if let Some(r) = rects.iter().find(|r| y >= r.top && y < r.bottom && x >= r.left && x < r.right) {
++                        x = r.right;
++                        continue;
++                    }
++                    let end = rects
++                        .iter()
++                        .filter(|r| y >= r.top && y < r.bottom && r.left > x)
++                        .map(|r| r.left)
++                        .min()
++                        .unwrap_or(u.right)
++                        .min(u.right);
++                    let o = y as usize * row_bytes;
++                    let (a, b) = (o + x as usize * 4, o + end as usize * 4);
++                    bitmap.data[a..b].copy_from_slice(&self.prev[a..b]);
++                    x = end;
++                }
++            }
++        }
++        for r in rects {
++            for y in r.top..r.bottom {
++                let o = y as usize * row_bytes;
++                let (a, b) = (o + r.left as usize * 4, o + r.right as usize * 4);
++                self.prev[a..b].copy_from_slice(&bitmap.data[a..b]);
++            }
++        }
++        true
++    }
++
++    /// The key of everything stage-wide that affects drawing, the sprites the
++    /// renderer would draw, and whether they can be tracked at all.
++    fn snapshot(player: &DirPlayer, bitmap: &Bitmap) -> (u64, Vec<SpriteState>, bool) {
++        let mut g = std::collections::hash_map::DefaultHasher::new();
++        (bitmap.width, bitmap.height, bitmap.data.as_ptr() as usize).hash(&mut g);
++        (player.movie.rect.width(), player.movie.rect.height()).hash(&mut g);
++        player.bg_color.hash(&mut g);
++        // A new map whenever a palette member changes.
++        (std::rc::Rc::as_ptr(&player.movie.cast_manager.palettes()) as usize).hash(&mut g);
++        format!("{:?}", get_system_default_palette()).hash(&mut g);
++        let mut can_track = player.trails_bitmap.is_none();
++
++        let score = &player.movie.score;
++        let mut sprites = Vec::new();
++        for channel in score.get_sorted_channels(player.movie.current_frame) {
++            let sprite = &channel.sprite;
++            let Some(member_ref) = sprite.member.as_ref() else { continue };
++            let Some(member) = player.movie.cast_manager.find_member_by_ref(member_ref) else { continue };
++            let rect = get_concrete_sprite_rect(player, sprite);
++            let mut h = std::collections::hash_map::DefaultHasher::new();
++            member_ref.hash(&mut h);
++            (sprite.visible, sprite.stretch, sprite.loc_h, sprite.loc_v, sprite.loc_z).hash(&mut h);
++            (sprite.width, sprite.height, sprite.ink, sprite.blend, sprite.back_color, sprite.fore_color).hash(&mut h);
++            (sprite.rotation.to_bits(), sprite.skew.to_bits(), sprite.flip_h, sprite.flip_v).hash(&mut h);
++            (&sprite.color, &sprite.bg_color, sprite.has_fore_color, sprite.has_back_color).hash(&mut h);
++            (sprite.has_size_tweened, sprite.has_size_changed, sprite.bitmap_size_owned_by_sprite, sprite.explicit_lingo_size).hash(&mut h);
++            (sprite.trails, sprite.quad).hash(&mut h);
++            (rect.left, rect.top, rect.right, rect.bottom).hash(&mut h);
++            let plain = sprite.rotation.abs() <= 0.1 && sprite.skew == 0.0 && sprite.quad.is_none();
++            if !plain || sprite.trails {
++                can_track = false;
++            }
++            let (volatile, clip_safe) = match &member.member_type {
++                CastMemberType::Bitmap(bm) => {
++                    bm.image_ref.hash(&mut h);
++                    bm.reg_point.hash(&mut h);
++                    (bm.info.width, bm.info.height).hash(&mut h);
++                    player.bitmap_manager.content_version(bm.image_ref).hash(&mut h);
++                    // Ink 9 draws through the next member's image.
++                    if sprite.ink == 9 {
++                        let mask = crate::player::cast_lib::CastMemberRef { cast_lib: member_ref.cast_lib, cast_member: member_ref.cast_member + 1 };
++                        if let Some(CastMemberType::Bitmap(m)) = player.movie.cast_manager.find_member_by_ref(&mask).map(|m| &m.member_type) {
++                            player.bitmap_manager.content_version(m.image_ref).hash(&mut h);
++                        }
++                    }
++                    let unscaled = rect.width() == bm.info.width as i32 && rect.height() == bm.info.height as i32;
++                    (false, !sprite.flip_h && !sprite.flip_v && unscaled)
++                }
++                CastMemberType::Shape(shape) => {
++                    let i = &shape.shape_info;
++                    format!("{:?}", i.shape_type).hash(&mut h);
++                    (i.rect_top, i.rect_left, i.rect_bottom, i.rect_right, i.pattern).hash(&mut h);
++                    (i.fore_color, i.back_color, i.fill_type, i.line_thickness, i.line_direction).hash(&mut h);
++                    (false, false)
++                }
++                // A focused field draws a caret that blinks on the clock.
++                CastMemberType::Field(f) if player.keyboard_focus_sprite != channel.number as i16 => {
++                    hash_field(f, &mut h);
++                    (false, false)
++                }
++                _ => (true, false),
++            };
++            sprites.push(SpriteState { channel: channel.number as i16, key: h.finish(), rect, volatile, clip_safe });
++        }
++        (g.finish(), sprites, can_track)
++    }
++}
++
++/// Everything about a field member that its drawing reads.
++fn hash_field(f: &crate::player::cast_member::FieldMember, h: &mut impl Hasher) {
++    (&f.text, &f.font, &f.font_style, f.font_size, f.font_id, f.word_wrap).hash(h);
++    format!("{:?}{:?}{:?}{:?}", f.alignment, f.box_type, f.anti_alias_type, f.formatting_runs).hash(h);
++    (f.text_height, f.max_height, f.fixed_line_space, f.top_spacing, f.anti_alias, f.width, f.height).hash(h);
++    (f.rect_left, f.rect_top, f.rect_right, f.rect_bottom, f.auto_tab, f.editable).hash(h);
++    (f.border, f.margin, f.box_drop_shadow, f.drop_shadow, f.scroll_top, f.hilite).hash(h);
++    (&f.fore_color, &f.back_color, f.sel_start, f.sel_end, f.sel_anchor).hash(h);
++    (f.kerning, f.kerning_threshold, f.use_hypertext_styles).hash(h);
++}
++
++/// A fresh 32-bit stage bitmap of the movie's size.
++pub fn new_stage_bitmap(player: &DirPlayer) -> Bitmap {
++    Bitmap::new(
++        player.movie.rect.width() as u16,
++        player.movie.rect.height() as u16,
++        32,
++        32,
++        0,
++        PaletteRef::BuiltIn(get_system_default_palette()),
++    )
 +}
 diff --git a/vm-rust/src/rt.rs b/vm-rust/src/rt.rs
 new file mode 100644

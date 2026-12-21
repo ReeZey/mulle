@@ -37,7 +37,6 @@ use vm_rust::player::native_audio::AudioSink;
 use vm_rust::player::testing::TestPlayer;
 use vm_rust::player::testing_shared::TestHarness;
 use vm_rust::player::{fire_pending_timeouts, reserve_player_mut, run_single_frame};
-use vm_rust::rendering::render_stage_to_bitmap;
 use vm_rust::rt::task::block_on;
 
 const ROOT: &str = "/3ds/mulle";
@@ -291,14 +290,132 @@ async fn run_tasks() {
 }
 
 async fn tick() {
+    let t = Instant::now();
     run_tasks().await;
     fire_pending_timeouts().await;
+    prof::add(prof::TASKS, t);
+    let t = Instant::now();
     let (playing, _) = run_single_frame().await;
+    prof::add(prof::FRAME, t);
     if playing {
+        let t = Instant::now();
         vm_rust::player::run_frame_epilogue().await;
         vm_rust::player::refresh_tempo_after_frame();
+        prof::add(prof::EPILOGUE, t);
     }
+    let t = Instant::now();
     run_tasks().await;
+    prof::add(prof::TASKS, t);
+}
+
+/// Mix sound now, counted as audio time.
+fn pump_audio() {
+    let t = Instant::now();
+    vm_rust::player::native_audio::pump();
+    prof::add(prof::AUDIO, t);
+}
+
+// ---- Frame time breakdown ----
+
+/// Where each frame's time goes, summed over a report period (5 s) and kept
+/// for the slowest frame of the period. Written to the log, shortened on the
+/// top screen.
+mod prof {
+    use std::cell::RefCell;
+    use std::time::Instant;
+
+    pub const INPUT: usize = 0; // taps and keys: their Lingo handlers
+    pub const TASKS: usize = 1; // async tasks (sound decoding, loads) and timeouts
+    pub const FRAME: usize = 2; // run_single_frame: score and frame Lingo
+    pub const EPILOGUE: usize = 3; // idle event, sound channels, cue points, cache trim
+    pub const AUDIO: usize = 4; // mixing into NDSP buffers
+    pub const STAGE: usize = 5; // compositing the 640x480 stage
+    pub const BLIT: usize = 6; // stage -> bottom framebuffer
+    pub const SWAP: usize = 7; // flush and swap buffers
+    pub const WAIT: usize = 8; // idle until the tempo's next frame
+    const N: usize = 9;
+    const NAMES: [&str; N] = ["input", "tasks", "frame", "idle", "audio", "stage", "blit", "swap", "wait"];
+
+    struct State {
+        cur: [u64; N],
+        sum: [u64; N],
+        total: u64,
+        frames: u32,
+        worst: u64,
+        worst_parts: [u64; N],
+    }
+    thread_local! {
+        static S: RefCell<State> = const { RefCell::new(State {
+            cur: [0; N], sum: [0; N], total: 0, frames: 0, worst: 0, worst_parts: [0; N],
+        }) };
+    }
+
+    pub fn add(phase: usize, since: Instant) {
+        let us = since.elapsed().as_micros() as u64;
+        S.with(|s| s.borrow_mut().cur[phase] += us);
+    }
+
+    /// Close a frame that took `wall` (start of input to end of wait).
+    pub fn end_frame(wall: Instant) {
+        let us = wall.elapsed().as_micros() as u64;
+        S.with(|s| {
+            let mut s = s.borrow_mut();
+            let cur = std::mem::take(&mut s.cur);
+            for i in 0..N {
+                s.sum[i] += cur[i];
+            }
+            s.total += us;
+            s.frames += 1;
+            // Busy time, not counting the wait, picks the slowest frame.
+            let busy = us - cur[WAIT].min(us);
+            if busy > s.worst {
+                s.worst = busy;
+                s.worst_parts = cur;
+            }
+        });
+    }
+
+    fn parts(p: &[u64; N], div: f64, out: &mut String) {
+        use std::fmt::Write;
+        let mut idx: Vec<usize> = (0..N).collect();
+        idx.sort_by_key(|&i| std::cmp::Reverse(p[i]));
+        for i in idx {
+            let ms = p[i] as f64 / 1000.0 / div;
+            if ms >= 0.5 {
+                let _ = write!(out, " {} {:.0}", NAMES[i], ms);
+            }
+        }
+    }
+
+    /// The period's report, then a reset. `None` before any frame.
+    /// Returns (log line, short screen line).
+    pub fn report(target_ms: u64) -> Option<(String, String)> {
+        S.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.frames == 0 {
+                return None;
+            }
+            let n = s.frames as f64;
+            let fps = n * 1_000_000.0 / s.total as f64;
+            let avg = s.total as f64 / 1000.0 / n;
+            let accounted: u64 = s.sum.iter().sum();
+            let other = s.total.saturating_sub(accounted) as f64 / 1000.0 / n;
+            let mut line = format!(
+                "{fps:.1}fps (tempo {:.0}) {avg:.0}ms/frame:",
+                1000.0 / target_ms as f64
+            );
+            parts(&s.sum, n, &mut line);
+            if other >= 0.5 {
+                line += &format!(" other {other:.0}");
+            }
+            let mut short = line.clone();
+            line += &format!(" | worst {:.0}ms:", s.worst as f64 / 1000.0);
+            parts(&s.worst_parts, 1.0, &mut line);
+            short.truncate(short.char_indices().nth(79).map_or(short.len(), |(i, _)| i));
+            *s = State { cur: s.cur, sum: [0; N], total: 0, frames: 0, worst: 0, worst_parts: [0; N] };
+            Some((line, short))
+        })
+    }
 }
 
 /// Where the pointer rests while the stylus is up: off the stage, as if a
@@ -400,9 +517,6 @@ fn pad_key(keys: KeyPad) -> Vec<(&'static str, u16)> {
 
 // ---- Stage → bottom screen ----
 
-static COMPOSITE_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static BLIT_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 /// What the bottom screen shows of the 640×480 stage.
 #[derive(Clone, Copy)]
 struct View {
@@ -424,33 +538,116 @@ impl View {
     }
 }
 
+/// What changed on screen, in screen pixels.
+#[derive(Clone)]
+enum ScreenDamage {
+    Full,
+    /// (x0, y0, x1, y1), exclusive ends; empty when nothing changed.
+    Rects(Vec<(usize, usize, usize, usize)>),
+}
+
+/// The stage bitmap, what the incremental renderer knows about it, and the
+/// screen damage of the previous frame. The bottom screen is double
+/// buffered, so the buffer being drawn holds the frame before last: it needs
+/// this frame's damage and the last one's.
+struct BottomView {
+    stage: Option<Bitmap>,
+    damage: vm_rust::rendering_damage::StageDamage,
+    last: ScreenDamage,
+    last_view: Option<(bool, i32, i32)>,
+    last_draw: Option<Instant>,
+}
+
+impl BottomView {
+    fn new() -> BottomView {
+        BottomView { stage: None, damage: vm_rust::rendering_damage::StageDamage::new(), last: ScreenDamage::Full, last_view: None, last_draw: None }
+    }
+}
+
 /// Render the stage and write the view of it into the bottom screen's
 /// framebuffer (BGR8, stored rotated: 320 columns of 240 pixels, bottom-up).
-fn draw(stage: &mut Option<Bitmap>, fb: *mut u8, view: &mut View) {
+/// Only what changed is redrawn and copied.
+fn draw(screen: &mut BottomView, fb: *mut u8, view: &mut View) {
+    use vm_rust::rendering_damage::Damage;
     let t = Instant::now();
-    reserve_player_mut(|player| {
+    let damage = reserve_player_mut(|player| {
         let w = player.movie.rect.width() as u16;
         let h = player.movie.rect.height() as u16;
-        let bmp = match &mut *stage {
+        let bmp = match &mut screen.stage {
             Some(b) if b.width == w && b.height == h => b,
             slot => slot.insert(Bitmap::new(w, h, 32, 32, 0, PaletteRef::BuiltIn(get_system_default_palette()))),
         };
-        render_stage_to_bitmap(player, bmp, None);
+        screen.damage.render(player, bmp)
     });
-    COMPOSITE_US.fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    prof::add(prof::STAGE, t);
     // Mix sound between rendering and the copy: a slow frame otherwise
     // outlasts the queued audio.
-    vm_rust::player::native_audio::pump();
+    pump_audio();
     let t = Instant::now();
-    blit(stage.as_ref().unwrap(), fb, view);
-    BLIT_US.fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    let bmp = screen.stage.as_ref().unwrap();
+    view.clamp(bmp.width as i32, bmp.height as i32);
+    let view_key = (view.zoom, view.ox, view.oy);
+    // A long gap between frames means something else may have drawn on the
+    // bottom screen (the system keyboard, the HOME menu): copy it all.
+    let gap = screen.last_draw.map_or(true, |d| d.elapsed() > Duration::from_millis(500));
+    screen.last_draw = Some(Instant::now());
+    let now = if gap || screen.last_view != Some(view_key) {
+        ScreenDamage::Full
+    } else {
+        match damage {
+            Damage::Full => ScreenDamage::Full,
+            Damage::None => ScreenDamage::Rects(Vec::new()),
+            Damage::Rects(r) => match to_screen(&r, bmp, view) {
+                Some(r) => ScreenDamage::Rects(r),
+                None => ScreenDamage::Full,
+            },
+        }
+    };
+    screen.last_view = Some(view_key);
+    let todo = match (&now, &screen.last) {
+        (ScreenDamage::Rects(a), ScreenDamage::Rects(b)) => ScreenDamage::Rects(a.iter().chain(b).cloned().collect()),
+        _ => ScreenDamage::Full,
+    };
+    match todo {
+        ScreenDamage::Full => blit(bmp, fb, view, 0, 0, 320, 240),
+        ScreenDamage::Rects(rects) => {
+            for (x0, y0, x1, y1) in rects {
+                blit(bmp, fb, view, x0, y0, x1, y1);
+            }
+        }
+    }
+    screen.last = now;
+    prof::add(prof::BLIT, t);
+}
+
+/// Stage rects → the screen pixels they touch, or `None` to copy everything.
+fn to_screen(rects: &[vm_rust::player::geometry::IntRect], bmp: &Bitmap, view: &View) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let (sw, sh) = (bmp.width as i32, bmp.height as i32);
+    let mut out = Vec::new();
+    for r in rects {
+        let (x0, y0, x1, y1) = if !view.zoom && sw == 640 && sh == 480 {
+            (r.left / 2, r.top / 2, (r.right + 1) / 2, (r.bottom + 1) / 2)
+        } else if view.zoom || (sw <= 320 && sh <= 240) {
+            let (ox, oy) = if view.zoom { (view.ox, view.oy) } else { (0, 0) };
+            (r.left - ox, r.top - oy, r.right - ox, r.bottom - oy)
+        } else {
+            return None;
+        };
+        let (x0, y0) = (x0.clamp(0, 320) as usize, y0.clamp(0, 240) as usize);
+        let (x1, y1) = (x1.clamp(0, 320) as usize, y1.clamp(0, 240) as usize);
+        if x0 < x1 && y0 < y1 {
+            out.push((x0, y0, x1, y1));
+        }
+    }
+    Some(out)
 }
 
 /// Output rows per band in [`blit`].
 const BAND: usize = 8;
 
-/// Copy the 32-bit RGBA stage to the bottom screen's framebuffer (BGR8,
-/// rotated: column-major, bottom row first), halving a 640×480 stage.
+/// Copy screen pixels (x0, y0)..(x1, y1) of the view of the 32-bit RGBA
+/// stage to the bottom screen's framebuffer (BGR8, rotated: column-major,
+/// bottom row first), halving a 640×480 stage.
 ///
 /// The framebuffer runs down columns and the stage along rows, so one of the
 /// two is walked with a stride. Walking the stage by columns (5 KB per step)
@@ -458,9 +655,8 @@ const BAND: usize = 8;
 /// hardware, though Azahar doesn't show it. Bands of [`BAND`] output rows keep
 /// the stage rows being read (one 32-byte cache line each) in the cache until
 /// all of a line's pixels are used; the framebuffer gets 24-byte runs.
-fn blit(bmp: &Bitmap, fb: *mut u8, view: &mut View) {
+fn blit(bmp: &Bitmap, fb: *mut u8, view: &View, x0: usize, y0: usize, x1: usize, y1: usize) {
     let (sw, sh) = (bmp.width as usize, bmp.height as usize);
-    view.clamp(sw as i32, sh as i32);
     let src = &bmp.data;
     assert!(src.len() >= sw * sh * 4);
     let fb = unsafe { std::slice::from_raw_parts_mut(fb, 320 * 240 * 3) };
@@ -480,10 +676,13 @@ fn blit(bmp: &Bitmap, fb: *mut u8, view: &mut View) {
     let halve = !view.zoom && sw == 640 && sh == 480;
     let one_to_one = view.zoom || (sw <= 320 && sh <= 240);
     let (ox, oy) = if view.zoom { (view.ox as usize, view.oy as usize) } else { (0, 0) };
-    for y0 in (0..240).step_by(BAND) {
-        for x in 0..320usize {
+    let (x1, y1) = (x1.min(320), y1.min(240));
+    let mut band = y0;
+    while band < y1 {
+        let band_end = (band + BAND).min(y1);
+        for x in x0..x1 {
             let col = &mut fb[x * 720..x * 720 + 720];
-            for y in y0..y0 + BAND {
+            for y in band..band_end {
                 let o = (239 - y) * 3;
                 if halve {
                     let a = (y * 2) * sw + x * 2;
@@ -503,6 +702,7 @@ fn blit(bmp: &Bitmap, fb: *mut u8, view: &mut View) {
                 }
             }
         }
+        band = band_end;
     }
 }
 
@@ -629,7 +829,7 @@ fn main() {
 
     let mut bottom = gfx.bottom_screen.borrow_mut();
     bottom.set_double_buffering(true);
-    let mut stage: Option<Bitmap> = None;
+    let mut screen = BottomView::new();
     let mut pending: VecDeque<Input> = VecDeque::new();
     let mut touching: Option<(i32, i32)> = None;
     let mut view = View { zoom: false, ox: 160, oy: 120 };
@@ -643,7 +843,6 @@ fn main() {
     let mut released_at: Option<(i32, i32)> = None;
     let mut last_press: Option<Instant> = None;
     let mut keyboard = SoftwareKeyboard::default();
-    let (mut frames, mut tick_ms, mut draw_ms) = (0u32, 0f64, 0f64);
     let mut report = Instant::now();
 
     // From here on only the input thread scans HID.
@@ -738,12 +937,13 @@ fn main() {
         // Moves go through at once; a press or a release (mouse or key) ends
         // the batch, so the game gets a frame between them, as with a real
         // mouse and keyboard.
-        let t = Instant::now();
         block_on(async {
             while let Some(ev) = pending.pop_front() {
                 let is_edge = !matches!(ev, Input::MouseMove(..));  // Hover ends the batch too
                 let was_up = matches!(ev, Input::MouseUp(..));
+                let t = Instant::now();
                 apply(&mut player, ev).await;
+                prof::add(prof::INPUT, t);
                 // A double tap's second press follows the first release in the
                 // same batch, so the two presses reach DirPlayer one frame apart
                 // rather than two: `the doubleClick` needs them within 500 ms.
@@ -756,7 +956,6 @@ fn main() {
             }
             tick().await;
         });
-        tick_ms += t.elapsed().as_secs_f64() * 1000.0;
         if let Some(p) = released_at {
             if !pending.iter().any(|e| matches!(e, Input::MouseUp(..))) {
                 released_at = None;
@@ -766,46 +965,43 @@ fn main() {
                 }
             }
         }
-        vm_rust::player::native_audio::pump();
+        pump_audio();
 
+        draw(&mut screen, bottom.raw_framebuffer().ptr, &mut view);
         let t = Instant::now();
-        draw(&mut stage, bottom.raw_framebuffer().ptr, &mut view);
         bottom.flush_buffers();
         bottom.swap_buffers();
-        draw_ms += t.elapsed().as_secs_f64() * 1000.0;
-        vm_rust::player::native_audio::pump();
-        frames += 1;
+        prof::add(prof::SWAP, t);
+        pump_audio();
 
+        let target_ms = tempo_ms();
         if report.elapsed() >= Duration::from_secs(5) {
-            let fps = frames as f64 / report.elapsed().as_secs_f64();
-            let line = format!(
-                "{:3.1}fps lingo {:4.0}ms draw {:4.0}ms (stage {:4.0} blit {:3.0}) heap {:4.1}/{:4.1}M f{} {}",
-                fps,
-                tick_ms / frames as f64,
-                draw_ms / frames as f64,
-                COMPOSITE_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames as f64,
-                BLIT_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames as f64,
-                mib(LIVE.load(std::sync::atomic::Ordering::Relaxed)),
-                mib(PEAK.load(std::sync::atomic::Ordering::Relaxed)),
-                vm_rust::player::reserve_player_ref(|p| p.movie.current_frame),
-                vm_rust::player::reserve_player_ref(|p| p.movie.file_name.clone()),
-            );
-            println!("{line}");
-            log_line(&line);
-            flush_log();
-            frames = 0;
-            tick_ms = 0.0;
-            draw_ms = 0.0;
             report = Instant::now();
+            if let Some((line, short)) = prof::report(target_ms) {
+                let where_ = format!(
+                    " heap {:.1}/{:.1}M f{} {}",
+                    mib(LIVE.load(std::sync::atomic::Ordering::Relaxed)),
+                    mib(PEAK.load(std::sync::atomic::Ordering::Relaxed)),
+                    vm_rust::player::reserve_player_ref(|p| p.movie.current_frame),
+                    vm_rust::player::reserve_player_ref(|p| p.movie.file_name.clone()),
+                );
+                println!("{short}{where_}");
+                log_line(&format!("{line}{where_}"));
+                flush_log();
+            }
         }
 
-        // Keep to the movie's tempo, playing sound meanwhile.
-        let budget = Duration::from_millis(tempo_ms());
+        // Keep to the movie's tempo, playing sound meanwhile. Time left over
+        // here is slack: the frame was faster than the tempo asks.
+        let t = Instant::now();
+        let budget = Duration::from_millis(target_ms);
         while frame_start.elapsed() < budget {
             block_on(run_tasks());
             vm_rust::player::native_audio::pump();
             std::thread::sleep(Duration::from_millis(2));
         }
+        prof::add(prof::WAIT, t);
+        prof::end_frame(frame_start);
     }
     // Quit the way the game's own quit key does (`systemKeys` in the `00`
     // cast): `killall` kills `gMulleGlobals`, whose `kill` saves the player.
